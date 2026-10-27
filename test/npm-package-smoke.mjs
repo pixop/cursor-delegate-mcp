@@ -69,7 +69,16 @@ try {
   }
   try {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["cancel", "delegate", "delegate_poll", "delegate_start", "doctor"]);
+    assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), [
+      "cancel",
+      "checkpoint_note",
+      "checkpoint_read",
+      "delegate",
+      "delegate_list",
+      "delegate_poll",
+      "delegate_start",
+      "doctor",
+    ]);
   } finally {
     await client.close();
   }

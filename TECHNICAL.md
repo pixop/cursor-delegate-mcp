@@ -26,6 +26,7 @@ Every tool returns its payload as one compact JSON text block and declares no MC
 
 - **`cancel`** — best-effort cancel of an in-flight delegation.
 - **`doctor`** — setup diagnostics (see below).
+- **`checkpoint_read` / `checkpoint_note` / `delegate_list`** — Pixop durable checkpoints outside git; see [PIXOP_CHECKPOINTS.md](PIXOP_CHECKPOINTS.md).
 
 ## `doctor` tool
 

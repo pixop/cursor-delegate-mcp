@@ -291,7 +291,16 @@ test("server advertises instructions, output schemas, and conservative tool anno
     assert.match(instructions, /filesReportedByEditTools/);
     const listed = await client.listTools();
     const tools = Object.fromEntries(listed.tools.map((tool) => [tool.name, tool]));
-    assert.deepEqual(Object.keys(tools).sort(), ["cancel", "delegate", "delegate_poll", "delegate_start", "doctor"]);
+    assert.deepEqual(Object.keys(tools).sort(), [
+      "cancel",
+      "checkpoint_note",
+      "checkpoint_read",
+      "delegate",
+      "delegate_list",
+      "delegate_poll",
+      "delegate_start",
+      "doctor",
+    ]);
     // The description is what a host reads immediately before calling, so it must not
     // reassert the workspace confinement the instructions just denied.
     assert.match(tools.delegate.description, /every permission the agent requests, in any mode and anywhere on disk/i);
