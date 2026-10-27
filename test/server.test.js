@@ -1,14 +1,32 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import process from "node:process";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { AcpClient } from "../src/acp-client.js";
 import { DEFAULT_MODEL, runDelegate as realRunDelegate } from "../src/delegate.js";
+import { checkpointPathForWorkspace, defaultCheckpointRoot, resolveWorkspacePath } from "../src/checkpoint.js";
 import { runDelegateTool, buildServer, delegateInputSchema, installSignalCleanup } from "../src/server.js";
+
+const isolatedCheckpointRoots = new Set();
+
+/** buildServer with a per-instance temp checkpoint root so tests never touch XDG state. */
+function buildTestServer(options = {}) {
+  const checkpointRoot = mkdtempSync(join(tmpdir(), "pixop-ckpt-test-"));
+  isolatedCheckpointRoots.add(checkpointRoot);
+  return buildServer({ ...options, checkpointRoot });
+}
+
+after(() => {
+  for (const root of isolatedCheckpointRoots) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // Every tool returns its payload as one compact JSON text block and no structuredContent, so
 // every assertion on their fields goes through here.
@@ -104,7 +122,7 @@ test('delegate tool rejects empty model before runDelegate is called', async () 
     called = true;
     return { result: "ok", stopReason: "end_turn", sessionId: "sess-empty-model", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -125,7 +143,7 @@ test('delegate tool trims whitespace from model before runDelegate', async () =>
     captured.push(args);
     return { result: "ok", stopReason: "end_turn", sessionId: "sess-trim-model", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -145,7 +163,7 @@ test('delegate tool defaults model to composer-2.5 when omitted', async () => {
     captured.push(args);
     return { result: "ok", stopReason: "end_turn", sessionId: "sess-default-model", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -165,7 +183,7 @@ test('delegate tool defaults fast to false end-to-end when the caller omits it',
     captured.push(args);
     return { result: "ok", stopReason: "end_turn", sessionId: "sess-z", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -190,7 +208,7 @@ test("delegate_start returns immediately and delegate_poll exposes progress then
     await gate;
     return { result: "done", stopReason: "end_turn", sessionId: "sess-async", filesReportedByEditTools: ["src/a.js"] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -235,8 +253,16 @@ test("delegate_start returns immediately and delegate_poll exposes progress then
 });
 
 test("delegate_poll reports failed and not-found async jobs without hanging", async () => {
+  const operationalPath = checkpointPathForWorkspace(
+    defaultCheckpointRoot(),
+    resolveWorkspacePath(process.cwd()),
+  );
+  const operationalBefore = existsSync(operationalPath)
+    ? readFileSync(operationalPath, "utf8")
+    : null;
+
   const runDelegate = async () => { throw new Error("boom"); };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -257,13 +283,22 @@ test("delegate_poll reports failed and not-found async jobs without hanging", as
 
     const missing = payload(await client.callTool({ name: "delegate_poll", arguments: { jobId: "job_missing" } }));
     assert.deepEqual(missing, { jobId: "job_missing", status: "not-found" });
+
+    const operationalAfter = existsSync(operationalPath)
+      ? readFileSync(operationalPath, "utf8")
+      : null;
+    assert.equal(
+      operationalAfter,
+      operationalBefore,
+      "async failure tests must not write to the default XDG checkpoint root",
+    );
   } finally {
     await client.close();
   }
 });
 
 test("server advertises instructions, output schemas, and conservative tool annotations", async () => {
-  const server = buildServer();
+  const server = buildTestServer();
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "contract-test-client", version: "1.0" });
 
@@ -471,7 +506,7 @@ test("cancel tool cancels an in-flight delegation and cleans up", async () => {
     await gate;
     return { result: "stopped", stopReason: "end_turn", sessionId: "sess-live", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -509,7 +544,7 @@ test("cancel tool with force kills the agent when delegation does not settle", a
     await gate;
     return { result: "stopped", stopReason: "end_turn", sessionId: "sess-force-kill", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate, forceGraceMs: 50 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 50 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -546,7 +581,7 @@ test("a plain cancel keeps the session cancellable, so force still escalates", a
     await gate;
     return { result: "stopped", stopReason: "end_turn", sessionId: "sess-escalate", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate, forceGraceMs: 50 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 50 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -583,7 +618,7 @@ test("force cancel reports cancelled and keeps the handle when no exit follows t
     await gate;
     return { result: "stopped", stopReason: "end_turn", sessionId: "sess-stubborn", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate, forceGraceMs: 50 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 50 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -635,7 +670,7 @@ test("force cancel does not untrack a resume that registers during stop()", asyn
     await gate2;
     return { result: "two", sessionId: "sess-race" };
   };
-  const server = buildServer({ runDelegate, forceGraceMs: 20 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 20 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -676,7 +711,7 @@ test("cancel tool with force returns cancelled when delegation settles during gr
     await gate;
     return { result: "done", stopReason: "end_turn", sessionId: "sess-force-settle", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate, forceGraceMs: 50 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 50 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -707,7 +742,7 @@ test("cancel force kills a real stub agent whose prompt never finishes", async (
     hardCapMs: 60000,   // far beyond the test, so the kill is what ends the turn
     handshakeMs: 10000,
   });
-  const server = buildServer({ runDelegate, forceGraceMs: 100 });
+  const server = buildTestServer({ runDelegate, forceGraceMs: 100 });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -744,7 +779,7 @@ test("delegate output omits cancelRequested when no cancel was requested", async
     sessionId: "sess-clean",
     filesReportedByEditTools: [],
   });
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -759,7 +794,7 @@ test("delegate output omits cancelRequested when no cancel was requested", async
 });
 
 test("cancel tool reports unknown sessions without erroring", async () => {
-  const server = buildServer({ runDelegate: async () => ({ result: "", stopReason: "end_turn", sessionId: "s", filesReportedByEditTools: [] }) });
+  const server = buildTestServer({ runDelegate: async () => ({ result: "", stopReason: "end_turn", sessionId: "s", filesReportedByEditTools: [] }) });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -780,7 +815,7 @@ test("cancel distinguishes a finished session (not-running) from an unknown id (
     onSessionReady("sess-finished", { cancel: async () => {}, stop: () => {} });
     return { result: "done", stopReason: "end_turn", sessionId: "sess-finished", filesReportedByEditTools: [] };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
 
@@ -815,7 +850,7 @@ test("doctor tool passes deep and client info through to runDoctor", async () =>
       env: {},
     };
   };
-  const server = buildServer({ runDoctor });
+  const server = buildTestServer({ runDoctor });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "doctor-test-client", version: "9.9" });
 
@@ -853,7 +888,7 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
     acp.stop = () => {};
     return acp;
   };
-  const server = buildServer({
+  const server = buildTestServer({
     runDelegate: (opts) => runDelegate({ ...opts, clientFactory }),
   });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
@@ -1010,7 +1045,7 @@ test("a session still being resumed outlives an equally old one that was seen on
     onSessionReady?.(sessionId, { stop: () => Promise.resolve(true) });
     return { result: "ok", sessionId };
   };
-  const server = buildServer({ runDelegate });
+  const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
