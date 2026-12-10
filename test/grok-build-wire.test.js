@@ -110,7 +110,15 @@ async function delegate(args, onPrompt, { load, hasEffort = false, hasFastTierOp
     if (settings.fast !== undefined) currentFast = settings.fast;
     const opts = options(model, effort, fast);
     if (!hasFastTierOption && rows !== null && rows[model]?.fast) {
-      return opts.map((o) => (o.id === "model" ? { ...o, currentValue: `${model}[fast=${fast}]` } : o));
+      /** @type {Record<string, string>} */
+      const inlineSettings = { ...settings };
+      if (inlineSettings.fast === undefined) inlineSettings.fast = fast;
+      const inline = Object.entries(inlineSettings)
+        .filter(([name]) => rows[model]?.[name] !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, value]) => `${name}=${value}`);
+      const suffix = inline.length ? `[${inline.join(",")}]` : "";
+      return opts.map((o) => (o.id === "model" ? { ...o, currentValue: `${model}${suffix}` } : o));
     }
     if (rows === null) {
       return [{ ...modelOption(`${model}[fast=false]`), currentValue: `${model}[fast=false]` }];
@@ -139,17 +147,9 @@ async function delegate(args, onPrompt, { load, hasEffort = false, hasFastTierOp
           if (modelFails) return agent.fail(frame, modelFails.code, modelFails.message, modelFails.data);
           if (reworded(frame)) return agent.fail(frame, -32602, "Invalid params", reword);
           if (bareFails) return agent.fail(frame, bareFails.code, bareFails.message, bareFails.data);
-          return answerModel(agent, frame, rows, (model, settings) => {
-            const configOptions = pickOpts(model, settings);
-            const entries = Object.entries(settings);
-            if (entries.length) {
-              const display = `${model}[${entries.map(([k, v]) => `${k}=${v}`).join(",")}]`;
-              return {
-                configOptions: configOptions.map((o) => (o.id === "model" ? { ...o, currentValue: display } : o)),
-              };
-            }
-            return { configOptions };
-          });
+          return answerModel(agent, frame, rows, (model, settings) => ({
+            configOptions: pickOpts(model, settings),
+          }));
         }
         if (frame.params.configId === "fast") {
           if (!hasFastTierOption) {

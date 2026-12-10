@@ -21,6 +21,7 @@ import {
   snapshotModelSessionSettings,
   snapshotSessionSettings,
   restoreSessionSettings,
+  setupObservationDiffers,
   verifyFastTier,
   verifyRequestedEffort,
 } from "../src/acp-verification.js";
@@ -220,6 +221,29 @@ test("assertEffortReadbackConsistent rejects inline and selector disagreement", 
       "high",
     ),
     (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("setupObservationDiffers detects inline effort changes between notifications and RPC replies", () => {
+  const prior = [{ id: "model", currentValue: "grok-4.7[reasoning_effort=low,fast=false]" }];
+  const next = [
+    { id: "model", currentValue: "grok-4.7[fast=false]" },
+    { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "high" }, { value: "low" }] },
+  ];
+  assert.equal(setupObservationDiffers(prior, next), true);
+});
+
+test("assertModelReadbackConsistent rejects contradictory session metadata fast tier", () => {
+  const client = {
+    sessionModels: { currentModelId: "composer-2.5[fast=true]" },
+    configOptions: [
+      { id: "model", currentValue: "composer-2.5" },
+      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    ],
+  };
+  assert.throws(
+    () => assertModelReadbackConsistent(client, client.configOptions),
+    (err) => err.reason === "invalid-fast-tier",
   );
 });
 

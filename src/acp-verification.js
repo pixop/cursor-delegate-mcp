@@ -37,7 +37,20 @@ export function setupObservationDiffers(prior, next) {
   } catch {
     return true;
   }
-  return effortLevelSignature(prior) !== effortLevelSignature(next);
+  return effortObservationSignature(prior) !== effortObservationSignature(next);
+}
+
+/** Standalone selectors plus inline effort from the model option value. */
+function effortObservationSignature(options) {
+  const levels = effortLevelSignature(options);
+  const inline = inlineSettingFromOptions(options, EFFORT_SETTING);
+  if (inline === undefined) return levels;
+  const token = `inline:${EFFORT_SETTING}=${inline}`;
+  if (!levels) return token;
+  const map = effortSettings(options);
+  const mapped = map?.[EFFORT_SETTING];
+  if (mapped !== undefined && mapped !== inline) return `${levels}|${token}`;
+  return levels || token;
 }
 
 export const EFFORT_SETTING = "reasoning_effort";
@@ -212,6 +225,54 @@ export function assertModelReadbackConsistent(client, options) {
       `Contradictory model readback: the model option reports ${JSON.stringify(fromOpt)}`
         + ` but session metadata reports ${JSON.stringify(fromSession)}.`,
     );
+  }
+  const sessionRaw = client.sessionModels?.currentModelId;
+  if (typeof sessionRaw === "string" && sessionRaw.includes("[")) {
+    const sessionParams = parseInlineModelParams(sessionRaw);
+    const optRaw = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : "";
+    const optParams = optRaw.includes("[") ? parseInlineModelParams(optRaw) : {};
+    if (sessionParams.fast !== undefined) {
+      const want = sessionParams.fast === "true";
+      try {
+        const reported = fastCurrentValue(options);
+        if (reported !== undefined && reported !== want) {
+          throw makeError(
+            "invalid-fast-tier",
+            `Session metadata reports fast=${sessionParams.fast} but config options report fast=${String(reported)}.`,
+          );
+        }
+        if (reported === undefined && want) {
+          throw makeError(
+            "invalid-fast-tier",
+            `Session metadata reports fast=true but config options did not confirm standard tier.`,
+          );
+        }
+      } catch (err) {
+        if (err?.reason === "invalid-fast-tier") throw err;
+        throw makeError(
+          "invalid-fast-tier",
+          "Session metadata and config options report contradictory fast tier settings.",
+        );
+      }
+    }
+    if (sessionParams[EFFORT_SETTING] !== undefined) {
+      const inline = inlineSettingFromOptions(options, EFFORT_SETTING);
+      const selector = (Array.isArray(options) ? options : []).find((o) => o?.id === EFFORT_SETTING)?.currentValue;
+      const seen = inline ?? (typeof selector === "string" ? selector : undefined);
+      if (seen !== undefined && seen !== sessionParams[EFFORT_SETTING]) {
+        throw makeError(
+          "invalid-effort",
+          `Session metadata reports reasoning_effort=${JSON.stringify(sessionParams[EFFORT_SETTING])}`
+            + ` but config options report ${JSON.stringify(seen)}.`,
+        );
+      }
+    }
+    if (optParams.fast !== undefined && sessionParams.fast !== undefined && optParams.fast !== sessionParams.fast) {
+      throw makeError(
+        "invalid-fast-tier",
+        `Session metadata and model option report contradictory fast tier settings.`,
+      );
+    }
   }
 }
 
@@ -391,11 +452,11 @@ export function assertVerifiedPrePrompt(client, options, expected) {
     );
   }
   if (expected.effort !== undefined) {
+    assertEffortReadbackConsistent(options, expected.effort);
     const paramId = (Array.isArray(options) ? options : [])
       .find((o) => o?.id === "model")?.currentValue;
     const inId = expected.effortInline === true && inlineEffortMatches(paramId, expected.effort);
     if (!inId) verifyRequestedEffort(options, effectiveModel, expected.effort);
-    assertEffortReadbackConsistent(options, expected.effort);
   }
   const { scalar, map } = effectiveEffortProjection(
     options,

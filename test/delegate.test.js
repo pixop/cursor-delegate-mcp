@@ -2669,6 +2669,120 @@ test("runDelegate rejects contradictory selector and inline effort before prompt
   assert.equal(prompted, false);
 });
 
+test("runDelegate applies standard tier before validating effort on a resumed Cursor session", async () => {
+  const out = await runDelegate({
+    spec: "task",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    fast: false,
+    inlineModelSettings: false,
+    resumeSessionId: "saved-fast",
+    workspace: process.cwd(),
+    clientFactory: () => {
+      const client = stubClient("sess-resume-fast");
+      const resumedOpts = () => [
+        { id: "model", currentValue: "gpt-6.2-sol" },
+        { id: "fast", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+        { id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "high" }] },
+      ];
+      client.loadSession = async (_id, cwd) => {
+        client.sessionModels = {
+          currentModelId: "gpt-6.2-sol",
+          availableModels: [{ modelId: "gpt-6.2-sol" }],
+        };
+        client.configOptions = resumedOpts();
+        client.sessionCwd = cwd;
+      };
+      client.setConfigOption = async (_sid, configId, value) => {
+        if (configId === "fast") {
+          client.configOptions = client.configOptions.map((o) => (
+            o.id === "fast" ? { ...o, currentValue: String(value) } : o
+          ));
+        } else if (configId === "reasoning_effort") {
+          const fast = client.configOptions.find((o) => o.id === "fast")?.currentValue ?? "false";
+          const accepted = fast === "true" ? ["medium"] : ["medium", "high"];
+          if (!accepted.includes(String(value))) {
+            throw Object.assign(new Error("nope"), { code: -32602, message: `Invalid effort ${value} at fast=${fast}` });
+          }
+          client.configOptions = client.configOptions.map((o) => (
+            o.id === "reasoning_effort" ? { ...o, currentValue: String(value) } : o
+          ));
+        } else if (configId === "model") {
+          client.sessionModels = { currentModelId: String(value).split("[")[0] };
+        }
+        return { configOptions: client.configOptions, models: client.sessionModels };
+      };
+      client.setModel = async (_s, id) => {
+        client.sessionModels = { currentModelId: String(id).split("[")[0] };
+        return { configOptions: client.configOptions, models: client.sessionModels };
+      };
+      return client;
+    },
+  });
+  assert.equal(out.effectiveEffort, "high");
+  assert.equal(out.effectiveFast, false);
+  assert.equal(out.resumed, true);
+});
+
+test("runDelegate rejects when a Grok setup notification reports inline effort the mode reply overwrites", async () => {
+  let prompted = false;
+  await assert.rejects(
+    () => runDelegate({
+      spec: "task", model: "grok-4.7", effort: "high", workspace: process.cwd(),
+      clientFactory: () => {
+        const client = stubClient("sess-grok-inline-note");
+        const wanted = [
+          { id: "model", currentValue: "grok-4.7[reasoning_effort=high,fast=false]" },
+          { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+        ];
+        client.newSession = async () => {
+          client.sessionModels = { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] };
+          client.configOptions = wanted;
+          return { sessionId: "sess-grok-inline-note" };
+        };
+        client.setModel = async () => ({ configOptions: wanted, models: client.sessionModels });
+        client.setConfigOption = async (_sid, configId, value) => {
+          if (configId === "reasoning_effort") {
+            client.configOptions = wanted.map((o) => (
+              o.id === "reasoning_effort" ? { ...o, currentValue: String(value) } : o
+            ));
+          }
+          return { configOptions: client.configOptions };
+        };
+        let modeCalls = 0;
+        client.setMode = async () => {
+          modeCalls++;
+          if (modeCalls === 1) {
+            client.emit("update", {
+              sessionId: "sess-grok-inline-note",
+              update: {
+                sessionUpdate: "config_option_update",
+                options: [
+                  { id: "model", currentValue: "grok-4.7[reasoning_effort=low,fast=false]" },
+                ],
+              },
+            });
+            return {
+              configOptions: [
+                { id: "model", currentValue: "grok-4.7[reasoning_effort=high,fast=false]" },
+                { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+              ],
+            };
+          }
+          return {};
+        };
+        client.prompt = async () => {
+          prompted = true;
+          return { stopReason: "end_turn" };
+        };
+        return client;
+      },
+    }),
+    (err) => err.reason === "invalid-effort",
+  );
+  assert.equal(prompted, false);
+});
+
 test("runDelegate rejects when a setup notification disagrees with the mode reply on model or effort", async () => {
   let prompted = false;
   await assert.rejects(

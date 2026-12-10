@@ -139,7 +139,7 @@ test("discoverCapabilities attempts emergency restore of opening settings on tim
   assert.equal(out.verified, false);
   assert.ok(out.warnings.some((w) => /timed out/i.test(w)));
   assert.ok(
-    out.warnings.some((w) => /emergency restore/i.test(w)),
+    out.warnings.some((w) => /restore.*(timeout|timed out|after timeout|opening session)/i.test(w)),
     out.warnings.join("; "),
   );
 });

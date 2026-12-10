@@ -348,6 +348,7 @@ function failRefusedSettings(refused, settingWarnings) {
  *   onTurnEnd?: () => void,
  *   onProgress?: (message: string) => void,
  *   progressThrottleMs?: number, heartbeatMs?: number, signal?: AbortSignal,
+ *   inlineModelSettings?: boolean,
  * }} [opts]
  */
 export async function runDelegate({
@@ -356,7 +357,7 @@ export async function runDelegate({
   handshakeMs, hardCapMs, timeoutMs,
   onClientReady, onSessionReady, onPromptSent, onTurnEnd, onProgress, progressThrottleMs = 2000,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
-  signal,
+  signal, inlineModelSettings,
 } = {}) {
   // No await before the abort listener below: addEventListener does not replay an abort that
   // already fired. Throw, not supervisor.abort(): tripping before supervise() installs its reject
@@ -557,7 +558,9 @@ export async function runDelegate({
   let effectiveFast;
   let verifiedModel;
   let chosenModel = model ?? DEFAULT_MODEL;
-  const inlineSettings = usesInlineModelSettings();
+  const inlineSettings = typeof inlineModelSettings === "boolean"
+    ? inlineModelSettings
+    : usesInlineModelSettings();
   const settingWarnings = [];
   const contextWarnings = [];
   // Set before the teardown in finally, which notes an unconfirmed stop on whichever is going out.
@@ -593,18 +596,79 @@ export async function runDelegate({
       // none, effort is a setting in the model id like fast and context.
       const settings = [];
       let listedEffort;
-      if (effort !== undefined) {
-        // Which of the two depends on the model's own list, known once it is selected.
+      let fastTierFallback = false;
+      const applyCursorFastTier = async () => {
+        const fastRpc = beginSetupRpc();
+        const fastRes = await applyFastSeparate(client, sessionId, fast);
+        if (fastRes.options) adoptObserved(fastRes.options, fastRpc);
+        fastTierFallback = fastRes.inlineFallback === true;
+        if (!fastRes.inlineFallback) return;
+        const inlineFastRpc = beginSetupRpc();
+        if (fast === true) {
+          const variant = advertisedFastTrueVariant(
+            setupState.observedOptions ?? client.configOptions,
+            chosenModel,
+          );
+          if (variant) {
+            adoptObserved(await setModelId(client, sessionId, variant), inlineFastRpc);
+          } else {
+            const tier = await selectModelInline(
+              client,
+              sessionId,
+              chosenModel,
+              [{ name: "fast", value: "true", arg: "fast", asked: true }],
+              selected,
+            );
+            if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
+            if (tier.options) adoptObserved(tier.options, inlineFastRpc);
+          }
+        } else {
+          const tier = await selectModelInline(
+            client,
+            sessionId,
+            chosenModel,
+            [{ name: "fast", value: "false", arg: "fast", asked: false }],
+            selected,
+          );
+          if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
+          if (tier.options) adoptObserved(tier.options, inlineFastRpc);
+        }
+      };
+      if (!inlineSettings) {
         if (!selected) {
           const modelRpc = beginSetupRpc();
           adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
           selected = true;
-        } else if (!observedOptions && Array.isArray(client.configOptions)) {
-          observedOptions = client.configOptions;
         }
-        if (Array.isArray(observedOptions) && observedOptions.some(isThoughtLevel)) listedEffort = checkEffort(chosenModel, effort, observedOptions);
-        else if (SETTING_VALUE.test(effort)) settings.push({ name: EFFORT_SETTING, value: effort, arg: "effort", asked: true });
-        else throw makeError("invalid-effort", `Invalid effort ${JSON.stringify(effort)} for ${JSON.stringify(chosenModel)}: not a level name.`);
+        await applyCursorFastTier();
+        observedOptions = setupState.observedOptions ?? observedOptions;
+      }
+      if (effort !== undefined) {
+        if (inlineSettings) {
+          if (!selected) {
+            const modelRpc = beginSetupRpc();
+            adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
+            selected = true;
+          } else if (!observedOptions && Array.isArray(client.configOptions)) {
+            observedOptions = client.configOptions;
+          }
+          if (Array.isArray(observedOptions) && observedOptions.some(isThoughtLevel)) {
+            listedEffort = checkEffort(chosenModel, effort, observedOptions);
+          } else if (SETTING_VALUE.test(effort)) {
+            settings.push({ name: EFFORT_SETTING, value: effort, arg: "effort", asked: true });
+          } else {
+            throw makeError("invalid-effort", `Invalid effort ${JSON.stringify(effort)} for ${JSON.stringify(chosenModel)}: not a level name.`);
+          }
+        } else {
+          observedOptions = setupState.observedOptions ?? client.configOptions ?? observedOptions;
+          if (!selected) {
+            const modelRpc = beginSetupRpc();
+            adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
+            selected = true;
+            observedOptions = setupState.observedOptions ?? observedOptions;
+          }
+          listedEffort = checkEffort(chosenModel, effort, observedOptions);
+        }
       }
       if (inlineSettings) {
         settings.push({ name: "fast", value: String(fast), arg: "fast", asked: fast === true });
@@ -629,45 +693,6 @@ export async function runDelegate({
         const modelRpc = beginSetupRpc();
         adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
         selected = true;
-      }
-      let fastTierFallback = false;
-      if (!inlineSettings) {
-        const fastRpc = beginSetupRpc();
-        const fastRes = await applyFastSeparate(client, sessionId, fast);
-        if (fastRes.options) adoptObserved(fastRes.options, fastRpc);
-        fastTierFallback = fastRes.inlineFallback === true;
-        if (fastRes.inlineFallback) {
-          const inlineFastRpc = beginSetupRpc();
-          if (fast === true) {
-            const variant = advertisedFastTrueVariant(
-              setupState.observedOptions ?? client.configOptions,
-              chosenModel,
-            );
-            if (variant) {
-              adoptObserved(await setModelId(client, sessionId, variant), inlineFastRpc);
-            } else {
-              const tier = await selectModelInline(
-                client,
-                sessionId,
-                chosenModel,
-                [{ name: "fast", value: "true", arg: "fast", asked: true }],
-                selected,
-              );
-              if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
-              if (tier.options) adoptObserved(tier.options, inlineFastRpc);
-            }
-          } else {
-            const tier = await selectModelInline(
-              client,
-              sessionId,
-              chosenModel,
-              [{ name: "fast", value: "false", arg: "fast", asked: false }],
-              selected,
-            );
-            if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
-            if (tier.options) adoptObserved(tier.options, inlineFastRpc);
-          }
-        }
       }
       if (!inlineSettings && context !== undefined && SETTING_VALUE.test(context)) {
         const ctxRpc = beginSetupRpc();
@@ -922,11 +947,7 @@ export async function discoverCapabilities({
   const probedAt = new Date().toISOString();
   const tmp = await mkdtemp(path.join(tmpdir(), "delegate-cap-probe-"));
   let client;
-  let timer;
   let raced = false;
-  let discoverySessionId;
-  /** @type {ReturnType<typeof snapshotSessionSettings> | undefined} */
-  let discoverySessionBaseline;
   let discoveryOpeningRestored = false;
   const emergencyRestoreMs = Math.min(2000, Math.max(250, Math.floor(deadlineMs / 4)));
   /** @type {import("./session-supervisor.js").SessionSupervisor | undefined} */
@@ -937,58 +958,98 @@ export async function discoverCapabilities({
       workspace: tmp,
       ...(isCursorEngine() ? {} : { agentEnv: { GROK_SUBAGENTS: "0" } }),
     });
-    supervisor = new SessionSupervisor(client, { handshakeMs, hardCapMs: deadlineMs + 5000 });
+    const discoveryHandshakeMs = Math.min(handshakeMs, deadlineMs);
+    supervisor = new SessionSupervisor(client, { handshakeMs: discoveryHandshakeMs, hardCapMs: deadlineMs + 5000 });
     try {
       return await supervisor.supervise(async () => {
-        await client.start();
-        guardDiscoveryClient(client);
-        await client.initialize();
-        const sess = await client.newSession(tmp);
-        discoverySessionId = sess.sessionId;
-        const sessionBaseline = snapshotSessionSettings(client);
-        discoverySessionBaseline = sessionBaseline;
-        const offered = (client.sessionModels?.availableModels ?? [])
-          .map((m) => m?.modelId)
-          .filter((id) => typeof id === "string");
+        /** @type {string|undefined} */
+        let sessId;
+        /** @type {ReturnType<typeof snapshotSessionSettings> | undefined} */
+        let sessionBaseline;
         /** @type {Record<string, { efforts: string[], fast: boolean[] }>} */
-        const perModel = Object.fromEntries(offered.map((id) => [id, { efforts: [], fast: [] }]));
+        const perModel = {};
         const verifiedIds = [];
         let settingsRestored = true;
-        for (const modelId of offered) {
-          let modelBaseline;
-          try {
-            modelBaseline = await snapshotModelSessionSettings(client, sess.sessionId, modelId);
-          } catch (err) {
-            settingsRestored = false;
-            warnings.push(`discovery could not snapshot settings for ${modelId}: ${err?.message || String(err)}`);
-            continue;
-          }
-          const probe = await probeModelCapabilities(client, sess.sessionId, modelId, engine);
-          warnings.push(...probe.warnings);
-          perModel[modelId] = probe.perModel;
-          if (probe.verified && probe.perModel.fast?.includes(false)) verifiedIds.push(modelId);
-          const restore = await restoreSessionSettings(client, sess.sessionId, modelBaseline, engine);
+        /** @type {Awaited<ReturnType<typeof snapshotModelSessionSettings>> | undefined} */
+        let activeModelBaseline;
+        const restoreSnapshot = async (snapshot, label) => {
+          if (!snapshot?.model || !sessId) return true;
+          const restore = await Promise.race([
+            restoreSessionSettings(client, sessId, snapshot, engine),
+            new Promise((resolve) => {
+              setTimeout(() => resolve({ ok: false, reason: "restore timed out" }), emergencyRestoreMs);
+            }),
+          ]);
           if (!restore.ok) {
             settingsRestored = false;
-            warnings.push(`discovery could not restore provider settings for ${modelId} after probe: ${restore.reason}`);
+            warnings.push(`discovery could not restore ${label}: ${restore.reason}`);
           }
-        }
-        const sessionRestore = await restoreSessionSettings(client, sess.sessionId, sessionBaseline, engine);
-        if (!sessionRestore.ok) {
-          settingsRestored = false;
-          warnings.push(`discovery could not restore opening session settings: ${sessionRestore.reason}`);
-        } else {
-          discoveryOpeningRestored = true;
-        }
-        const verified = verifiedIds.length > 0 && settingsRestored;
-        return {
-          models: verified ? verifiedIds : [],
-          perModel,
-          verified,
-          probeMethod,
-          warnings,
-          probedAt,
+          return restore.ok;
         };
+        const discoveryWork = async () => {
+          await client.start();
+          guardDiscoveryClient(client);
+          await client.initialize();
+          const sess = await client.newSession(tmp);
+          sessId = sess.sessionId;
+          supervisor.promptStarted();
+          sessionBaseline = snapshotSessionSettings(client);
+          const offered = (client.sessionModels?.availableModels ?? [])
+            .map((m) => m?.modelId)
+            .filter((id) => typeof id === "string");
+          for (const id of offered) perModel[id] = { efforts: [], fast: [] };
+          for (const modelId of offered) {
+            let modelBaseline;
+            try {
+              modelBaseline = await snapshotModelSessionSettings(client, sess.sessionId, modelId);
+            } catch (err) {
+              settingsRestored = false;
+              warnings.push(`discovery could not snapshot settings for ${modelId}: ${err?.message || String(err)}`);
+              continue;
+            }
+            activeModelBaseline = modelBaseline;
+            const probe = await probeModelCapabilities(client, sess.sessionId, modelId, engine);
+            warnings.push(...probe.warnings);
+            perModel[modelId] = probe.perModel;
+            if (probe.verified && probe.perModel.fast?.includes(false)) verifiedIds.push(modelId);
+            if (!await restoreSnapshot(modelBaseline, `provider settings for ${modelId} after probe`)) {
+              activeModelBaseline = undefined;
+            }
+          }
+          if (await restoreSnapshot(sessionBaseline, "opening session settings")) {
+            discoveryOpeningRestored = true;
+            activeModelBaseline = undefined;
+          }
+          const verified = verifiedIds.length > 0 && settingsRestored;
+          return {
+            models: verified ? verifiedIds : [],
+            perModel,
+            verified,
+            probeMethod,
+            warnings,
+            probedAt,
+          };
+        };
+        let innerTimer;
+        try {
+          return await Promise.race([
+            discoveryWork(),
+            new Promise((_, reject) => {
+              innerTimer = setTimeout(() => {
+                raced = true;
+                reject(makeError("handshake-timeout", "ACP capability discovery timed out."));
+              }, deadlineMs);
+            }),
+          ]);
+        } catch (err) {
+          const snapshots = [activeModelBaseline, sessionBaseline].filter((s) => s?.model);
+          for (const snap of snapshots) {
+            await restoreSnapshot(snap, `provider settings for ${snap.model} after timeout`);
+          }
+          throw err;
+        } finally {
+          clearTimeout(innerTimer);
+        }
       });
     } finally {
       supervisor.finish();
@@ -998,55 +1059,28 @@ export async function discoverCapabilities({
   let result;
   let cleanupOk = true;
   try {
-    result = await Promise.race([
-      run(),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          raced = true;
-          try { supervisor?.abort(); } catch {}
-          reject(makeError("handshake-timeout", "ACP capability discovery timed out."));
-        }, deadlineMs);
-      }),
-    ]);
+    result = await run();
   } catch (err) {
     warnings.push(err?.message || String(err));
+    const timedOut = raced || err?.reason === "handshake-timeout";
+    if (timedOut && !warnings.some((w) => /timed out/i.test(w))) {
+      warnings.push("ACP capability discovery timed out.");
+    }
     result = {
       models: [],
       perModel: {},
       verified: false,
-      probeMethod: raced ? "timeout" : "error",
+      probeMethod: timedOut ? "timeout" : "error",
       warnings,
       probedAt,
     };
   } finally {
-    clearTimeout(timer);
     try { supervisor?.finish(); } catch {}
-    if (client && discoverySessionId && discoverySessionBaseline && !discoveryOpeningRestored) {
-      try {
-        const emergency = await Promise.race([
-          restoreSessionSettings(client, discoverySessionId, discoverySessionBaseline, engine),
-          new Promise((resolve) => {
-            setTimeout(() => resolve({ ok: false, reason: "emergency restore timed out" }), emergencyRestoreMs);
-          }),
-        ]);
-        if (!emergency.ok) {
-          warnings.push(`discovery emergency restore of opening settings failed: ${emergency.reason}`);
-          if (result) {
-            result.verified = false;
-            result.models = [];
-            result.warnings = [...warnings];
-          }
-        } else {
-          discoveryOpeningRestored = true;
-        }
-      } catch (err) {
-        warnings.push(`discovery emergency restore failed: ${err?.message || String(err)}`);
-        if (result) {
-          result.verified = false;
-          result.models = [];
-          result.warnings = [...warnings];
-        }
-      }
+    if (!discoveryOpeningRestored && raced && result) {
+      result.verified = false;
+      result.models = [];
+      warnings.push("discovery could not confirm opening session settings were restored before teardown.");
+      result.warnings = [...warnings];
     }
     let exited = true;
     if (client) {
