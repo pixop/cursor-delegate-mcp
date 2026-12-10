@@ -3,7 +3,9 @@
 // directory, and neither cmd.exe nor PowerShell expands `test/*.test.js` for npm.
 // Extra node flags (e.g. --experimental-test-coverage) pass straight through, and test
 // files named after them (`npm test -- test/proc.test.js`) run in place of the full list.
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -25,5 +27,14 @@ if (!named && files.length === 0) {
 // In-process tests assume the Grok plugin profile unless a case spawns its own subprocess.
 const testEnv = { ...process.env };
 if (!testEnv.DELEGATE_ENGINE) testEnv.DELEGATE_ENGINE = "grok";
-const { status, signal } = spawnSync(process.execPath, ["--test", ...args, ...files], { stdio: "inherit", env: testEnv });
-process.exit(signal ? 1 : status ?? 1);
+// Never let tests (including subprocess smoke tests) touch live handoff state.
+const testStateDir = mkdtempSync(join(tmpdir(), "pixop-test-state-"));
+testEnv.XDG_STATE_HOME = testStateDir;
+let exitCode = 1;
+try {
+  const { status, signal } = spawnSync(process.execPath, ["--test", ...args, ...files], { stdio: "inherit", env: testEnv });
+  exitCode = signal ? 1 : status ?? 1;
+} finally {
+  rmSync(testStateDir, { recursive: true, force: true });
+}
+process.exit(exitCode);

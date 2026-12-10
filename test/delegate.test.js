@@ -5,12 +5,13 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { chmodSync, writeFileSync, unlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { z } from "zod";
 import { AcpClient } from "../src/acp-client.js";
 import { isChildAlive } from "../src/proc.js";
 import { runDelegate as rawRunDelegate } from "../src/delegate.js";
+import { resolveWorkspacePath } from "../src/checkpoint.js";
 import { delegateOutputShape } from "./output-shapes.js";
 
 // Every result this suite produces is parsed against a strict copy of delegateOutputShape.
@@ -2285,6 +2286,44 @@ test("frames arriving after the prompt settles do not mutate the finished turn",
   });
   assert.equal(out.result, "answer");
   assert.equal(out.filesReportedByEditTools, undefined, "a frame after the turn belongs to no turn");
+});
+
+test("runDelegate passes canonical workspace to the client factory for spawn cwd", async (t) => {
+  const ws = mkdtempSync(path.join(tmpdir(), "cdm-delegate-ws-"));
+  t.after(() => { rmSync(ws, { recursive: true, force: true }); });
+  let factoryOpts;
+  const clientFactory = (opts) => {
+    factoryOpts = opts;
+    return fakeFactory(opts);
+  };
+  await runDelegate({ workspace: ws, spec: "task", clientFactory });
+  assert.equal(factoryOpts.workspace, resolveWorkspacePath(ws));
+});
+
+function loadSessionCwdFactory(loadCwds) {
+  return (opts) => {
+    const client = fakeFactory(opts);
+    const origLoad = client.loadSession.bind(client);
+    client.loadSession = async (sessionId, cwd) => {
+      loadCwds.push(cwd);
+      return origLoad(sessionId, cwd);
+    };
+    return client;
+  };
+}
+
+test("runDelegate passes the same canonical workspace for session resumption", async (t) => {
+  const ws = mkdtempSync(path.join(tmpdir(), "cdm-delegate-resume-"));
+  t.after(() => { rmSync(ws, { recursive: true, force: true }); });
+  const workspaceDir = resolveWorkspacePath(ws);
+  const loadCwds = [];
+  await runDelegate({
+    workspace: ws,
+    spec: "task",
+    resumeSessionId: "sess-1",
+    clientFactory: loadSessionCwdFactory(loadCwds),
+  });
+  assert.deepEqual(loadCwds, [workspaceDir]);
 });
 
 test("a delegation without a workspace is refused before anything is spawned", async () => {

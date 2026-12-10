@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { lstatSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { splitArgs, resolveAcpSpawn, commandExists, spawnArgv } from "../src/spawn.js";
+import { commandForWorkspaceSpawn, splitArgs, resolveAcpSpawn, commandExists, spawnArgv } from "../src/spawn.js";
 
 test("splitArgs splits plain whitespace-separated tokens", () => {
   assert.deepEqual(splitArgs("acp --verbose"), ["acp", "--verbose"]);
@@ -161,6 +161,75 @@ test("a switch set in another letter case counts only where the OS matches names
 });
 
 // Real spawn with the resolved options: the child reports the environment it actually got.
+test("commandForWorkspaceSpawn is a no-op off Windows", () => {
+  assert.equal(commandForWorkspaceSpawn("cursor-agent", { shell: true }, { platform: "linux" }), "cursor-agent");
+});
+
+test("commandForWorkspaceSpawn shell:false does not probe a bare launcher on Windows", () => {
+  let probed = false;
+  const out = commandForWorkspaceSpawn("cursor-agent", { shell: false }, {
+    platform: "win32",
+    cwd: "/bridge",
+    where: () => {
+      probed = true;
+      return { status: 0, stdout: "C:\\agent.cmd\n" };
+    },
+  });
+  assert.equal(out, "cursor-agent");
+  assert.equal(probed, false);
+});
+
+test("commandForWorkspaceSpawn shell:true resolves bare launcher via where.exe from bridge cwd", () => {
+  let seen;
+  const out = commandForWorkspaceSpawn("cursor-agent", { shell: true }, {
+    platform: "win32",
+    cwd: "D:\\bridge",
+    where: (name, cwd) => {
+      seen = { name, cwd };
+      return { status: 0, stdout: "C:\\Tools\\cursor-agent.cmd\r\n" };
+    },
+  });
+  assert.deepEqual(seen, { name: "cursor-agent", cwd: "D:\\bridge" });
+  assert.equal(out, "C:\\Tools\\cursor-agent.cmd");
+});
+
+test("commandForWorkspaceSpawn quotes a resolved path with spaces for shell:true", () => {
+  const out = commandForWorkspaceSpawn("cursor-agent", { shell: true }, {
+    platform: "win32",
+    cwd: "/bridge",
+    where: () => ({ status: 0, stdout: "C:\\Program Files\\Cursor\\cursor-agent.cmd\n" }),
+  });
+  assert.equal(out, '"C:\\Program Files\\Cursor\\cursor-agent.cmd"');
+});
+
+test("commandForWorkspaceSpawn fails closed when where.exe finds nothing", () => {
+  assert.throws(
+    () => commandForWorkspaceSpawn("cursor-agent", { shell: true }, {
+      platform: "win32",
+      cwd: "/bridge",
+      where: () => ({ status: 1, stdout: "", stderr: "INFO: Could not find files" }),
+    }),
+    (err) => {
+      assert.equal(err.reason, "agent-not-found");
+      assert.match(err.message, /not found on PATH/);
+      return true;
+    }
+  );
+});
+
+test("commandForWorkspaceSpawn resolves a relative explicit path from bridge cwd (shell:false)", () => {
+  const out = commandForWorkspaceSpawn(".\\bin\\agent.cmd", { shell: false }, {
+    platform: "win32",
+    cwd: "D:\\bridge",
+  });
+  assert.equal(out, path.win32.resolve("D:\\bridge", ".\\bin\\agent.cmd"));
+});
+
+test("commandForWorkspaceSpawn preserves a quoted absolute command on shell:true", () => {
+  const cmd = '"C:\\Program Files\\agent.cmd"';
+  assert.equal(commandForWorkspaceSpawn(cmd, { shell: true }, { platform: "win32", cwd: "D:\\ws" }), cmd);
+});
+
 test("resolveAcpSpawn drops MSYSTEM and SHELL from the agent's environment on win32", { skip: process.platform !== "win32" }, async () => {
   const { spawnSync } = await import("node:child_process");
   const prev = { MSYSTEM: process.env.MSYSTEM, SHELL: process.env.SHELL };

@@ -26,6 +26,7 @@ unknown input fields, are rejected by the MCP SDK before the tool runs.
 
 - **`cancel`** — best-effort cancel of an in-flight delegation.
 - **`doctor`** — setup diagnostics (see below).
+- **`checkpoint_read` / `checkpoint_note` / `delegate_list`** — Pixop durable checkpoints outside git; see [PIXOP_CHECKPOINTS.md](PIXOP_CHECKPOINTS.md).
 
 ## `doctor` tool
 

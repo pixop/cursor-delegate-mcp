@@ -6,6 +6,8 @@ import { join, relative } from "node:path";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OWNER = "src/proc.js";
+// Sync probes only: where.exe for win32 launcher resolution; git for checkpoint summaries.
+const SYNC_PROBE_ONLY = new Set(["src/spawn.js", "src/checkpoint.js"]);
 
 // Every way in names the module in a string literal.
 const REACHES_CHILD_PROCESS = /(["'`])(?:node:)?child_process\1/;
@@ -32,6 +34,6 @@ test("the gate sees every way a module can reach child_process", () => {
 test("only src/proc.js reaches child_process", () => {
   const offenders = sources(join(ROOT, "src"))
     .map((path) => relative(ROOT, path).split("\\").join("/"))
-    .filter((file) => file !== OWNER && REACHES_CHILD_PROCESS.test(readFileSync(join(ROOT, file), "utf8")));
+    .filter((file) => file !== OWNER && !SYNC_PROBE_ONLY.has(file) && REACHES_CHILD_PROCESS.test(readFileSync(join(ROOT, file), "utf8")));
   assert.deepEqual(offenders, [], offenders.map((file) => `${file} reaches node:child_process. Start processes with spawnChild from ${OWNER}, so shutdown can reach them.`).join("\n"));
 });

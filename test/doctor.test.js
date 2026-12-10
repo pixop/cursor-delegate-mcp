@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { probeAgentVersion, runDoctor as rawRunDoctor } from "../src/doctor.js";
+import { resolveWorkspacePath } from "../src/checkpoint.js";
 import { AcpClient } from "../src/acp-client.js";
 import { createChildRegistry, isChildAlive } from "../src/proc.js";
 import { doctorOutputShape, doctorAgentShape, doctorSessionShape, doctorModelsShape } from "./output-shapes.js";
@@ -203,8 +204,9 @@ test("runDoctor deep:false does not run handshake", async () => {
 
 test("runDoctor deep:true runs handshake via clientFactory", async () => {
   const calls = [];
-  const clientFactory = ({ spawnSpec }) => {
+  const clientFactory = ({ spawnSpec, workspace }) => {
     calls.push("factory");
+    calls.push("workspace", workspace);
     return {
       start: async () => { calls.push("start"); },
       initialize: async () => { calls.push("initialize"); },
@@ -231,6 +233,7 @@ test("runDoctor deep:true runs handshake via clientFactory", async () => {
   assert.ok(calls.includes("initialize"));
   assert.ok(calls.includes("newSession"));
   assert.ok(calls.includes("stop"));
+  assert.ok(calls.includes(resolveWorkspacePath(process.cwd())));
 });
 
 // model and mode are reported as models.current and session.modes, so they are dropped here.

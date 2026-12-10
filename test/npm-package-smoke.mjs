@@ -52,6 +52,7 @@ try {
     command: process.execPath,
     args: [join(installedAlias, "src", "server.js")],
     cwd: temp,
+    env: { ...process.env, XDG_STATE_HOME: join(temp, "state") },
     stderr: "pipe",
   });
   let serverStderr = "";
@@ -69,7 +70,16 @@ try {
   }
   try {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["cancel", "delegate", "delegate_poll", "delegate_start", "doctor"]);
+    assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), [
+      "cancel",
+      "checkpoint_note",
+      "checkpoint_read",
+      "delegate",
+      "delegate_list",
+      "delegate_poll",
+      "delegate_start",
+      "doctor",
+    ]);
   } finally {
     await client.close();
   }

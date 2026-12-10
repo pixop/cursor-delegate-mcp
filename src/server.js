@@ -14,6 +14,7 @@ import { children } from "./proc.js";
 import { installSignalCleanup } from "./shutdown.js";
 import { TASKS_EXTENSION, createTaskStore, listsTasks, registerTaskHandlers, runAsTask } from "./tasks.js";
 import { bridgeMcpName, isCursorEngine, mcpServerInfo } from "./engine-profile.js";
+import { createCheckpointStore } from "./checkpoint.js";
 
 const ICON_BASE = `https://raw.githubusercontent.com/andreilungeanu/grok-delegate-mcp/v${VERSION}/assets`;
 /** @type {Array<{ src: string, mimeType: string, sizes: string[], theme: "light" | "dark" }>} */
@@ -51,6 +52,14 @@ function unregisterInFlight(map, sessionId, handle) {
 // (still resumable) session from an id that never existed.
 const seenSessions = new Set();
 
+const SEEN_SESSIONS_CAP = 500;
+function rememberSession(set, id) {
+  if (id == null) return;
+  if (set.has(id)) set.delete(id);
+  set.add(id);
+  if (set.size > SEEN_SESSIONS_CAP) set.delete(set.values().next().value);
+}
+
 // Delegations answered as MCP tasks. Module-level, as inFlight: a task outlives the request that
 // started it, and serveStdio may build more than one server instance.
 const taskStore = createTaskStore();
@@ -58,7 +67,7 @@ const taskStore = createTaskStore();
 // Read at connect, so only what decides whether to delegate at all. Call-time facts belong on
 // the parameter descriptions.
 const backend = isCursorEngine() ? "Cursor" : "Grok";
-export const SERVER_INSTRUCTIONS = `Ask ${backend} or hand it coding work through the delegate tool for short calls, or delegate_start plus delegate_poll when the host has a short request deadline or the work may run for minutes — on hosts that speak the MCP Tasks extension, delegate can instead answer as a task once the prompt is sent. Every permission the agent requests is auto-approved, in every mode. ${isCursorEngine() ? "agent, ask and plan reach any file the user account can; mode instructs the agent rather than limiting it." : "agent reaches any file the user account can; the CLI narrows ask and plan as the mode argument describes."} Scope workspace tightly and review git status and the diff after every run — filesReportedByEditTools carries only what the agent's edit tools reported; git is authoritative.`;
+export const SERVER_INSTRUCTIONS = `Ask ${backend} or hand it coding work through the delegate tool for short calls, or delegate_start plus delegate_poll when the host has a short request deadline or the work may run for minutes — on hosts that speak the MCP Tasks extension, delegate can instead answer as a task once the prompt is sent. Every permission the agent requests is auto-approved, in every mode. ${isCursorEngine() ? "agent, ask and plan reach any file the user account can; mode instructs the agent rather than limiting it." : "agent reaches any file the user account can; the CLI narrows ask and plan as the mode argument describes."} Scope workspace tightly and review git status and the diff after every run — filesReportedByEditTools carries only what the agent's edit tools reported; git is authoritative. Pixop ChatGPT hosts: time-box orchestration to about 12–15 minutes per turn, poll delegate_poll while jobs run, call checkpoint_note before handing off, and start the next turn with checkpoint_read — the server cannot end or start ChatGPT turns automatically.`;
 
 // Strict: an unknown key is almost always a typo, and a dropped resumeSessionId starts a new session.
 export const delegateInputSchema = z.object({
@@ -126,12 +135,15 @@ export async function runDelegateTool({
       contextFiles,
       onProgress,
       signal,
+      onClientReady: (client) => {
+        handle = { client, cancelRequested: false };
+      },
       onPromptSent: onPromptSent && ((sessionId, resumeNote) => onPromptSent(sessionId, handle, resumeNote)),
       onSessionReady: (sessionId, client) => {
         capturedSessionId = sessionId;
-        handle = { client, cancelRequested: false };
+        handle ??= { client, cancelRequested: false };
         registerInFlight(inFlight, sessionId, handle);
-        seenSessions.add(sessionId);
+        rememberSession(seenSessions, sessionId);
         try { onSessionOpened?.(sessionId); } catch {}
         // Sent now so a host that can call tools concurrently has an id to cancel mid-run.
         onProgress(`session ready: ${sessionId}`);
@@ -163,11 +175,15 @@ export async function runDelegateTool({
  *   inFlight?: Map<string, Set<any>>,
  *   era?: "legacy" | "modern",
  *   tasks?: ReturnType<typeof createTaskStore>,
+ *   checkpointStore?: ReturnType<typeof createCheckpointStore>,
+ *   checkpointRoot?: string,
  * }} [opts]
  */
 export function buildServer({
   runDelegate: runDelegateInjected, runDoctor: runDoctorInjected, forceGraceMs = 5000,
   inFlight: flights = inFlight, era, tasks = taskStore,
+  checkpointStore: checkpointStoreInjected,
+  checkpointRoot,
 } = {}) {
   const runDelegate = runDelegateInjected || runDelegateDefault;
   const runDoctor = runDoctorInjected || runDoctorDefault;
@@ -177,6 +193,13 @@ export function buildServer({
   // independently of that request, and poll reads the latest state. A server restart stops
   // in-flight agents through the normal signal cleanup and forgets completed jobs.
   const asyncJobs = new Map();
+  const checkpointStore = checkpointStoreInjected ?? createCheckpointStore({
+    root: checkpointRoot,
+    isJobLive: (jobId) => {
+      const job = asyncJobs.get(jobId);
+      return job?.status === "running";
+    },
+  });
   const ASYNC_JOBS_CAP = 200;
   const pruneAsyncJobs = () => {
     if (asyncJobs.size < ASYNC_JOBS_CAP) return;
@@ -198,6 +221,15 @@ export function buildServer({
     pruneAsyncJobs();
     const job = { jobId: `job_${randomUUID()}`, status: "running", progress: "starting" };
     asyncJobs.set(job.jobId, job);
+    try {
+      checkpointStore.onJobStart({
+        jobId: job.jobId,
+        workspace: args.workspace,
+        mode: args.mode,
+        model: args.model,
+        resumeSessionId: args.resumeSessionId,
+      });
+    } catch {}
 
     // Do NOT forward the delegate_start request's AbortSignal. The whole point is that the agent
     // outlives the short initiating MCP request; cancellation remains explicit via sessionId.
@@ -208,27 +240,45 @@ export function buildServer({
       inFlight: flights,
       seenSessions,
       signal: undefined,
-      onProgress: (message) => { job.progress = message; },
-      onSessionOpened: (sessionId) => { job.sessionId = sessionId; },
+      onProgress: (message) => {
+        job.progress = message;
+        try { checkpointStore.onJobProgress(job.jobId, message); } catch {}
+      },
+      onSessionOpened: (sessionId) => {
+        job.sessionId = sessionId;
+        try { checkpointStore.onSessionReady(job.jobId, sessionId); } catch {}
+      },
     })).then((response) => {
       const textPart = response?.content?.find((part) => part.type === "text");
       const responseText = textPart?.type === "text" ? textPart.text : "";
       if (response?.isError) {
         job.status = "failed";
         job.error = responseText || "delegate failed";
+        try {
+          checkpointStore.onJobFailed(job.jobId, { sessionId: job.sessionId, error: job.error });
+        } catch {}
         return;
       }
       try {
         job.result = JSON.parse(responseText);
         job.status = "completed";
         job.sessionId ||= job.result?.sessionId;
+        try {
+          checkpointStore.onJobCompleted(job.jobId, { sessionId: job.sessionId, result: job.result });
+        } catch {}
       } catch (err) {
         job.status = "failed";
         job.error = `delegate result parse failed: ${err?.message || String(err)}`;
+        try {
+          checkpointStore.onJobFailed(job.jobId, { sessionId: job.sessionId, error: job.error });
+        } catch {}
       }
     }).catch((err) => {
       job.status = "failed";
       job.error = `delegate failed: ${err?.message || String(err)}`;
+      try {
+        checkpointStore.onJobFailed(job.jobId, { sessionId: job.sessionId, error: job.error });
+      } catch {}
     });
     return job;
   };
@@ -378,6 +428,87 @@ export function buildServer({
       if (!observed.every(Boolean)) return cancelResult("cancelled", sessionId);
       for (const handle of toKill) unregisterInFlight(flights, sessionId, handle);
       return cancelResult("killed", sessionId);
+    }
+  );
+
+  const workspaceArg = z.string().trim().min(1, "workspace must not be blank")
+    .describe("Agent working directory (must exist). Checkpoints are keyed by canonical path outside the git worktree.");
+
+  server.registerTool(
+    "checkpoint_read",
+    {
+      description:
+        "Read the latest durable Pixop checkpoint for a workspace (outside git: XDG state). Use at the start of a new ChatGPT turn after a handoff — then delegate_poll if mcpJobLive is true, or delegate_start with resumeSessionId if interrupted but the Cursor session may still exist. Does not persist task briefs. The host cannot force ChatGPT to end a turn; orchestrators should checkpoint and return around 12–15 minutes.",
+      inputSchema: z.object({ workspace: workspaceArg }).strict(),
+      title: "Read durable delegation checkpoint",
+      annotations: {
+        title: "Read durable delegation checkpoint",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ workspace }) => {
+      let out;
+      try {
+        out = checkpointStore.readForWorkspace(workspace);
+      } catch (err) {
+        out = { status: "error", error: err?.message || String(err) };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(out) }] };
+    }
+  );
+
+  server.registerTool(
+    "checkpoint_note",
+    {
+      description:
+        "Save a decision-level handoff (concise summary and next steps) for work done outside Cursor or before ending a ChatGPT turn. Does not store full specs or secrets. Pair with checkpoint_read on the next turn. Optional jobId must match the active checkpoint job when set.",
+      inputSchema: z.object({
+        workspace: workspaceArg,
+        conciseSummary: z.string().trim().min(1).describe("Short factual summary of what was decided or done."),
+        nextSteps: z.string().trim().min(1).describe("Concrete next actions for the following turn."),
+        jobId: z.string().trim().min(1).optional(),
+      }).strict(),
+      title: "Write checkpoint handoff note",
+      annotations: {
+        title: "Write checkpoint handoff note",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ workspace, conciseSummary, nextSteps, jobId }) => {
+      let out;
+      try {
+        out = checkpointStore.writeHandoff(workspace, { conciseSummary, nextSteps, jobId });
+      } catch (err) {
+        out = { status: "error", error: err?.message || String(err) };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(out) }] };
+    }
+  );
+
+  server.registerTool(
+    "delegate_list",
+    {
+      description:
+        "List in-process delegate_start jobs only. Empty after MCP restart — use checkpoint_read(workspace) for durable last-known state. Never blindly retry a side-effecting command; confirm git state first.",
+      inputSchema: z.object({}).strict(),
+      title: "List async delegate jobs (process-local)",
+      annotations: {
+        title: "List async delegate jobs (process-local)",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const out = checkpointStore.listDelegateJobs(asyncJobs);
+      return { content: [{ type: "text", text: JSON.stringify(out) }] };
     }
   );
 

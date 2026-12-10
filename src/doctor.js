@@ -3,6 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { AcpClient } from "./acp-client.js";
 import { commandExists, resolveAcpSpawn } from "./spawn.js";
 import { children, spawnChild, stopChild } from "./proc.js";
+import { resolveWorkspacePath } from "./checkpoint.js";
 import { readPackageVersion } from "./version.js";
 import { describeOptions } from "./model-options.js";
 import { DEFAULT_MODEL } from "./delegate.js";
@@ -146,14 +147,15 @@ function describeWorkspace(workspace, warnings) {
 
 async function runDeepHandshake({ spawnSpec, clientFactory, workspace, timeoutMs, signal }) {
   if (signal?.aborted) return { session: { ok: false, error: "Handshake aborted by MCP host" } };
-  const client = clientFactory({ spawnSpec });
+  const workspaceDir = workspace ? resolveWorkspacePath(workspace) : process.cwd();
+  const client = clientFactory({ spawnSpec, workspace: workspaceDir });
   let timer;
   let onAbort;
   try {
     const work = (async () => {
       await client.start();
       await client.initialize();
-      await client.newSession(workspace);
+      await client.newSession(workspaceDir);
     })();
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {

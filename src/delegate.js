@@ -6,6 +6,7 @@ import { existsSync, statSync, realpathSync } from "node:fs";
 // sync: they validate arguments before the spawn.
 import { readFile } from "node:fs/promises";
 import { AcpClient } from "./acp-client.js";
+import { resolveWorkspacePath } from "./checkpoint.js";
 import { DEFAULT_HARD_CAP_MS, SessionSupervisor } from "./session-supervisor.js";
 import { normalizeAgentReportedFiles } from "./agent-reported-files.js";
 import { makeTurnState } from "./turn-state.js";
@@ -344,6 +345,7 @@ async function selectModel(client, sessionId, model, settings, selected) {
  *   model?: string, effort?: string, fast?: boolean, context?: string,
  *   contextFiles?: string[], clientFactory?: (opts: any) => any,
  *   handshakeMs?: number, hardCapMs?: number, timeoutMs?: number,
+ *   onClientReady?: (client: any) => void,
  *   onSessionReady?: (sessionId: string, client: any) => void,
  *   onPromptSent?: (sessionId: string, resumeNote?: string) => void,
  *   onTurnEnd?: () => void,
@@ -355,7 +357,7 @@ export async function runDelegate({
   spec, mode = "agent", resumeSessionId, workspace,
   model, effort, fast = false, context, contextFiles, clientFactory,
   handshakeMs, hardCapMs, timeoutMs,
-  onSessionReady, onPromptSent, onTurnEnd, onProgress, progressThrottleMs = 2000,
+  onClientReady, onSessionReady, onPromptSent, onTurnEnd, onProgress, progressThrottleMs = 2000,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   signal,
 } = {}) {
@@ -367,6 +369,7 @@ export async function runDelegate({
   }
   // Before the spawn: validating later costs a process, a handshake and a billed turn.
   assertWorkspace(workspace);
+  const workspaceDir = resolveWorkspacePath(workspace);
   assertSpec(spec);
   const promptText = spec;
   const capMs = hardCapMs ?? timeoutMs ?? delegateEnvMs("HARD_CAP_MS", DEFAULT_HARD_CAP_MS);
@@ -390,11 +393,16 @@ export async function runDelegate({
 
   const make = clientFactory || ((opts) => new AcpClient(opts));
   const client = make({
+    workspace: workspaceDir,
     onPlanHandoff: state.recordPlanHandoff,
     onQuestions: state.recordQuestions,
     // Grok Build subagents are off; cursor-agent has no equivalent knob on this path.
     ...(isCursorEngine() ? {} : { agentEnv: { GROK_SUBAGENTS: "0" } }),
   });
+  // Handed over before the spawn, because from client.start() there is an agent process and the
+  // caller needs something that can stop it. onSessionReady is roughly 3.4s later — a host going
+  // away inside that window used to exit with the agent already running and nothing holding it.
+  onClientReady?.(client);
   const supervisor = new SessionSupervisor(client, { handshakeMs: shakeMs, hardCapMs: capMs });
   const onAbort = () => supervisor.abort();
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -524,7 +532,7 @@ export async function runDelegate({
     const res = await supervisor.supervise(async () => {
       await client.start();
       await client.initialize();
-      const sess = await openSession(client, resumeSessionId, workspace);
+      const sess = await openSession(client, resumeSessionId, workspaceDir);
       sessionId = sess.sessionId;
       resumeMissed = sess.resumeMissed === true;
       supervisor.setSessionId(sessionId);

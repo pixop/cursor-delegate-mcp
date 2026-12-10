@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { createRequestRouter } from "./request-router.js";
-import { commandExists, overlayEnv, resolveAcpSpawn } from "./spawn.js";
+import { commandExists, commandForWorkspaceSpawn, overlayEnv, resolveAcpSpawn } from "./spawn.js";
 import { children, isChildAlive, spawnChild, stopChild } from "./proc.js";
 import { VERSION } from "./version.js";
 import { makeError } from "./errors.js";
@@ -35,19 +35,21 @@ export class AcpClient extends EventEmitter {
   /**
    * @param {{
    *   spawnSpec?: { command: string, args: string[], options?: { env?: NodeJS.ProcessEnv, [key: string]: any } },
+   *   workspace?: string,
    *   agentEnv?: Record<string, string>,
    *   onPlanHandoff?: (planContent: any) => void,
    *   onQuestions?: (questions: any, toolCallId?: any) => void,
    *   registry?: import("./proc.js").ChildRegistry,
    * }} [opts]
    */
-  constructor({ spawnSpec, agentEnv, onPlanHandoff, onQuestions, registry = children } = {}) {
+  constructor({ spawnSpec, workspace, agentEnv, onPlanHandoff, onQuestions, registry = children } = {}) {
     super();
     const spec = spawnSpec || resolveAcpSpawn();
     // agentEnv: variables for this agent process alone, over the spec's environment.
     this.spawnSpec = agentEnv
       ? { ...spec, options: { ...spec.options, env: overlayEnv(spec.options?.env ?? process.env, agentEnv) } }
       : spec;
+    this.workspace = workspace;
     this.registry = registry;
     /** @type {any} */
     this._child = null;
@@ -65,11 +67,21 @@ export class AcpClient extends EventEmitter {
 
   async start() {
     const { command, args, options } = this.spawnSpec;
-    const opts = /** @type {{ shell?: boolean, env?: NodeJS.ProcessEnv }} */ (options);
-    if (opts?.shell && !commandExists(command, opts.env)) {
-      throw makeError("spawn-failed", `Failed to spawn agent (${command}): not found on PATH. ${agentInstallHint()}`);
+    const opts = /** @type {{ shell?: boolean, env?: NodeJS.ProcessEnv, cwd?: string }} */ ({ ...options });
+    let spawnCommand = command;
+    // Custom agents are discovered at ACP process startup cwd, not session/new cwd — launch here.
+    if (this.workspace) {
+      opts.cwd = this.workspace;
+      try {
+        spawnCommand = commandForWorkspaceSpawn(command, options);
+      } catch (e) {
+        return Promise.reject(e);
+      }
     }
-    this._child = spawnChild(command, args, opts, { stdio: ["pipe", "pipe", "pipe"] }, this.registry);
+    if (opts?.shell && !commandExists(spawnCommand, opts.env)) {
+      throw makeError("spawn-failed", `Failed to spawn agent (${spawnCommand}): not found on PATH. ${agentInstallHint()}`);
+    }
+    this._child = spawnChild(spawnCommand, args, opts, { stdio: ["pipe", "pipe", "pipe"] }, this.registry);
     this.stderrBuffer = "";
     // Keeps a UTF-8 character split across reads whole.
     const stderrDecoder = new StringDecoder("utf8");
