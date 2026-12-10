@@ -9,6 +9,7 @@ import {
   applyFastSeparate,
   applyEffortConfig,
   effectiveEffortProjection,
+  fastCurrentValue,
   guardDiscoveryClient,
   inlineEffortMatches,
   observedFastTier,
@@ -426,4 +427,165 @@ test("restoreSessionSettings returns to the baseline model and fast tier", async
   assert.equal(restored.ok, true);
   assert.equal(snapshotSessionSettings(client).model, baseline.model);
   assert.equal(snapshotSessionSettings(client).fast, "false");
+});
+
+test("fastCurrentValue rejects contradictory inline fast settings", () => {
+  assert.throws(
+    () => fastCurrentValue([{ id: "model", currentValue: "m[fast=true,fast=false]" }]),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+});
+
+test("assertEffortReadbackConsistent rejects inline effort that disagrees with the request", () => {
+  assert.throws(
+    () => assertEffortReadbackConsistent([{ id: "model", currentValue: "m[reasoning_effort=low]" }], "high"),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("effectiveEffortProjection requires a reported map when effort was requested", () => {
+  assert.throws(
+    () => effectiveEffortProjection([{ id: "model", currentValue: "m" }], "high", false),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("effectiveEffortProjection rejects a matched id whose live value disagrees", () => {
+  const options = [
+    { id: "model", currentValue: "m" },
+    { id: "reasoning_effort", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+  ];
+  assert.throws(
+    () => effectiveEffortProjection(options, "high", false),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("applyFastSeparate fails when the agent returns no config options", async () => {
+  const client = {
+    configOptions: [{ id: "model", currentValue: "m" }, { id: "fast", currentValue: "false" }],
+    setConfigOption: async () => ({}),
+  };
+  await assert.rejects(
+    () => applyFastSeparate(client, "s", false),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+});
+
+test("setModelId rejects when the agent confirms a different model", async () => {
+  const client = {
+    sessionModels: { currentModelId: "other" },
+    configOptions: [{ id: "model", currentValue: "other" }],
+    setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32601 }); },
+    setModel: async () => ({ models: { currentModelId: "other" } }),
+  };
+  await assert.rejects(
+    () => setModelId(client, "s", "wanted"),
+    (err) => err.reason === "unknown-model",
+  );
+});
+
+test("restoreSessionSettings rejects when effort readback disagrees with the baseline", async () => {
+  const client = {
+    sessionModels: { currentModelId: "m" },
+    configOptions: modelOptions("m", "high"),
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        client.configOptions = modelOptions(String(value).split("[")[0], "high");
+        client.sessionModels = { currentModelId: String(value).split("[")[0] };
+      } else if (configId === "fast") {
+        client.configOptions = client.configOptions.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+      } else if (configId === "reasoning_effort") {
+        client.configOptions = modelOptions("m", "high");
+      }
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+    setModel: async (_s, id) => {
+      client.configOptions = modelOptions(String(id).split("[")[0], "high");
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+  };
+  const baseline = { model: "m", fast: "false", efforts: { reasoning_effort: "medium" } };
+  const restored = await restoreSessionSettings(client, "s", baseline, { inlineSettings: false });
+  assert.equal(restored.ok, false);
+  assert.match(restored.reason, /Restored effort/);
+});
+
+test("restoreSessionSettings restores inline effort when no thought-level option is listed", async () => {
+  let current = "inline-m";
+  const client = {
+    sessionModels: { currentModelId: current },
+    configOptions: [{ id: "model", currentValue: "inline-m[reasoning_effort=medium,fast=false]", options: [{ value: "inline-m" }, { value: "inline-m[reasoning_effort=high,fast=false]" }] }],
+    setConfigOption: async (_s, _id, value) => {
+      current = String(value).split("[")[0];
+      const effort = /reasoning_effort=([^,\]]+)/.exec(String(value))?.[1] ?? "medium";
+      const fast = /fast=([^,\]]+)/.exec(String(value))?.[1] ?? "false";
+      const display = String(value).includes("[") ? String(value) : `inline-m[reasoning_effort=${effort},fast=${fast}]`;
+      client.configOptions = [{ id: "model", currentValue: display, options: client.configOptions[0].options }];
+      client.sessionModels = { currentModelId: current };
+      return { configOptions: client.configOptions };
+    },
+    setModel: async (_s, id) => {
+      client.configOptions = [{ id: "model", currentValue: String(id), options: client.configOptions[0].options }];
+      return { configOptions: client.configOptions };
+    },
+  };
+  const baseline = { model: "inline-m", fast: "false", efforts: { reasoning_effort: "medium" } };
+  client.configOptions = [{ id: "model", currentValue: "inline-m[reasoning_effort=high,fast=false]", options: client.configOptions[0].options }];
+  const restored = await restoreSessionSettings(client, "s", baseline, { inlineSettings: true });
+  assert.equal(restored.ok, true);
+  assert.ok(inlineEffortMatches(client.configOptions.find((o) => o.id === "model")?.currentValue, "medium"));
+});
+
+test("restoreSessionSettings fails when a baseline fast tier cannot be applied", async () => {
+  const client = {
+    sessionModels: { currentModelId: "m" },
+    configOptions: [{ id: "model", currentValue: "m" }],
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        client.configOptions = [{ id: "model", currentValue: String(value).split("[")[0] }];
+        return { configOptions: client.configOptions };
+      }
+      throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" });
+    },
+    setModel: async (_s, id) => {
+      client.configOptions = [{ id: "model", currentValue: String(id).split("[")[0] }];
+      return { configOptions: client.configOptions };
+    },
+  };
+  const restored = await restoreSessionSettings(client, "s", { model: "m", fast: "false" }, { inlineSettings: false });
+  assert.equal(restored.ok, false);
+  assert.match(restored.reason, /fast/);
+});
+
+test("probeModelCapabilities probes inline fast=true via parameterized model ids", async () => {
+  const variants = ["grok-m", "grok-m[fast=true]", "grok-m[fast=false,reasoning_effort=high]"];
+  let current = "grok-m[fast=false,reasoning_effort=high]";
+  const client = {
+    sessionModels: { currentModelId: "grok-m" },
+    configOptions: [{ id: "model", currentValue: current, options: variants.map((value) => ({ value })) }],
+    setConfigOption: async (_s, _id, value) => {
+      current = String(value);
+      client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+      client.sessionModels = { currentModelId: String(value).split("[")[0] };
+      return { configOptions: client.configOptions };
+    },
+    setModel: async (_s, id) => {
+      current = String(id);
+      client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+      return { configOptions: client.configOptions };
+    },
+  };
+  const out = await probeModelCapabilities(client, "s", "grok-m", { inlineSettings: true });
+  assert.equal(out.verified, true);
+  assert.deepEqual(out.perModel.fast, [false, true]);
+});
+
+test("snapshotSessionSettings captures inline effort from the model id", () => {
+  const client = {
+    sessionModels: { currentModelId: "m" },
+    configOptions: [{ id: "model", currentValue: "m[reasoning_effort=high,fast=false]" }],
+  };
+  const snap = snapshotSessionSettings(client);
+  assert.deepEqual(snap.efforts, { reasoning_effort: "high" });
 });

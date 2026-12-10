@@ -126,6 +126,36 @@ test("discoverCapabilities verifies inline-only Grok effort from parameterized m
   assert.ok(out.perModel["inline-effort-model"].efforts.includes("medium"));
 });
 
+test("discoverCapabilities aborts a hung restore RPC and still tears down", async () => {
+  const hang = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-restore-hang.js", import.meta.url));
+  const started = Date.now();
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [hang], options: { shell: false } },
+    }),
+    deadlineMs: 250,
+    handshakeMs: 5000,
+  });
+  assert.equal(out.verified, false);
+  assert.equal(out.probeMethod, "timeout");
+  assert.ok(Date.now() - started < 8000);
+});
+
+test("discoverCapabilities is unverified when effort settings are not restored after probing", async () => {
+  const bad = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-bad-effort-restore.js", import.meta.url));
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [bad], options: { shell: false } },
+    }),
+    deadlineMs: 15000,
+    handshakeMs: 15000,
+  });
+  assert.equal(out.verified, false);
+  assert.ok(out.warnings.some((w) => /could not restore provider settings/i.test(w) || /Restored effort/i.test(w)));
+});
+
 test("discoverCapabilities downgrades verified when agent stop is not confirmed", async () => {
   const out = await discoverCapabilities({
     clientFactory: (opts) => {

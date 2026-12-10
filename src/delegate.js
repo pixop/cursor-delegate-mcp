@@ -441,10 +441,10 @@ export async function runDelegate({
   // set; only this guard keeps them out of progress.
   client.on("background-task", (update) => { if (promptInFlight) state.recordBackgroundTask(update); });
   const setupState = { observedOptions: /** @type {any[]|undefined} */ (undefined) };
-  const applySetupReply = (opts) => {
+  const applySetupReply = (opts, source = "rpc") => {
     if (!opts) return undefined;
     const prior = setupState.observedOptions;
-    if (prior) {
+    if (prior && source === "rpc") {
       try {
         const prevFast = fastCurrentValue(prior);
         const nextFast = fastCurrentValue(opts);
@@ -458,9 +458,10 @@ export async function runDelegate({
       }
     }
     setupState.observedOptions = opts;
+    client.configOptions = opts;
     return opts;
   };
-  const absorbSetupOptions = (res) => applySetupReply(mergeConfigObservation(client, res));
+  const absorbSetupOptions = (res) => applySetupReply(mergeConfigObservation(client, res), "rpc");
   const onSetupConfigUpdate = (u) => {
     if (promptInFlight || !sessionId) return;
     if (typeof u?.sessionId === "string" && u.sessionId !== sessionId) return;
@@ -470,10 +471,7 @@ export async function runDelegate({
       : up.sessionUpdate === "config_option_update" && Array.isArray(up.options)
         ? up.options
         : undefined;
-    if (incoming) {
-      client.configOptions = incoming;
-      setupState.observedOptions = incoming;
-    }
+    if (incoming) applySetupReply(incoming, "notification");
   };
   client.on("update", onSetupConfigUpdate);
   const recordEdits = (up) => {
@@ -894,13 +892,15 @@ export async function discoverCapabilities({
   let client;
   let timer;
   let raced = false;
+  /** @type {import("./session-supervisor.js").SessionSupervisor | undefined} */
+  let supervisor;
   const run = async () => {
     const make = clientFactory || ((opts) => new AcpClient(opts));
     client = make({
       workspace: tmp,
       ...(isCursorEngine() ? {} : { agentEnv: { GROK_SUBAGENTS: "0" } }),
     });
-    const supervisor = new SessionSupervisor(client, { handshakeMs, hardCapMs: deadlineMs + 5000 });
+    supervisor = new SessionSupervisor(client, { handshakeMs, hardCapMs: deadlineMs + 5000 });
     try {
       return await supervisor.supervise(async () => {
         await client.start();
@@ -962,6 +962,7 @@ export async function discoverCapabilities({
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           raced = true;
+          try { supervisor?.abort(); } catch {}
           reject(makeError("handshake-timeout", "ACP capability discovery timed out."));
         }, deadlineMs);
       }),
@@ -978,6 +979,7 @@ export async function discoverCapabilities({
     };
   } finally {
     clearTimeout(timer);
+    try { supervisor?.finish(); } catch {}
     let exited = true;
     if (client) {
       try { exited = await client.stop(); } catch { exited = false; }
