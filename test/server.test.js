@@ -6,12 +6,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport, CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY } from "@modelcontextprotocol/server";
+import { Client } from "@modelcontextprotocol/client";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { AcpClient } from "../src/acp-client.js";
 import { DEFAULT_MODEL, runDelegate as realRunDelegate } from "../src/delegate.js";
 import { checkpointPathForWorkspace, defaultCheckpointRoot, resolveWorkspacePath } from "../src/checkpoint.js";
-import { runDelegateTool, buildServer, delegateInputSchema, installSignalCleanup } from "../src/server.js";
+import { runDelegateTool, buildServer, delegateInputSchema } from "../src/server.js";
+import { TASKS_EXTENSION, createTaskStore } from "../src/tasks.js";
+import { createChildRegistry } from "../src/proc.js";
 
 const isolatedCheckpointRoots = new Set();
 
@@ -33,17 +36,471 @@ after(() => {
 const payload = (res) => JSON.parse(res.content[0].text);
 
 // Real AcpClient over a stub subprocess, so force-kill exercises the actual treeKill path.
-function stubClientFactory(stubFile) {
-  return ({ mode, onCreatePlan }) => new AcpClient({
+function stubClientFactory(stubFile, registry) {
+  return (opts) => new AcpClient({
+    ...opts,
     spawnSpec: {
       command: process.execPath,
       args: [fileURLToPath(new URL(`./fixtures/${stubFile}`, import.meta.url))],
       options: { shell: false },
     },
-    mode,
-    onCreatePlan,
+    registry,
   });
 }
+
+// Through serveStdio, the production entry, in each MCP era it serves: a 2025-era host opens with
+// initialize; a 2026-07-28 one sends its identity and capabilities with every request.
+const ERAS = [["2025", undefined], ["2026-07-28", { mode: { pin: "2026-07-28" } }]];
+async function connectEra(versionNegotiation, serverOpts) {
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const served = serveStdio(({ era }) => buildServer({ ...serverOpts, era }), { transport: serverTransport });
+  const client = new Client(
+    { name: "era-host", version: "3" },
+    { capabilities: { elicitation: { form: {} } }, ...(versionNegotiation ? { versionNegotiation } : {}) }
+  );
+  await client.connect(clientTransport);
+  return { client, close: async () => { await client.close(); await served.close(); } };
+}
+
+test("doctor on a 2025-era connection reports the initialize identity over a request's envelope keys", async () => {
+  const runDoctor = async ({ getClientInfo }) => getClientInfo();
+  const { client, close } = await connectEra(undefined, { runDoctor });
+  try {
+    const info = payload(await client.callTool({
+      name: "doctor",
+      arguments: {},
+      _meta: {
+        [CLIENT_INFO_META_KEY]: { name: "per-request", version: "9" },
+        [CLIENT_CAPABILITIES_META_KEY]: { sampling: {} },
+        [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+      },
+    }));
+    assert.equal(info.version?.name, "era-host");
+    assert.deepEqual(info.capabilities?.elicitation, { form: {} });
+    assert.match(info.protocolVersion, /^2025-/);
+  } finally {
+    await close();
+  }
+});
+
+for (const [era, versionNegotiation] of ERAS) {
+  test(`doctor reports the host's identity and protocol revision on a ${era}-era connection`, async () => {
+    const runDoctor = async ({ getClientInfo }) => getClientInfo();
+    const { client, close } = await connectEra(versionNegotiation, { runDoctor });
+    try {
+      const info = payload(await client.callTool({ name: "doctor", arguments: {} }));
+      assert.equal(info.version?.name, "era-host");
+      assert.deepEqual(info.capabilities?.elicitation, { form: {} });
+      if (era === "2025") assert.match(info.protocolVersion, /^2025-/);
+      else assert.equal(info.protocolVersion, "2026-07-28");
+    } finally {
+      await close();
+    }
+  });
+
+  test(`delegate sends progress and sees the host's cancellation on a ${era}-era connection`, async () => {
+    let aborted;
+    const runDelegate = async ({ onProgress, onSessionReady, signal }) => {
+      onSessionReady(`sess-${era}`, { cancel: async () => {}, stop: () => true });
+      onProgress("tick");
+      aborted = new Promise((resolve) => signal.addEventListener("abort", () => resolve(true), { once: true }));
+      await aborted;
+      return { result: "", sessionId: `sess-${era}` };
+    };
+    const { client, close } = await connectEra(versionNegotiation, { runDelegate });
+    try {
+      const host = new AbortController();
+      const messages = [];
+      let ticked;
+      const tick = new Promise((resolve) => { ticked = resolve; });
+      const call = client.callTool(
+        { name: "delegate", arguments: { workspace: process.cwd(), spec: "x" } },
+        { signal: host.signal, onprogress: (p) => { messages.push(p.message); if (p.message === "tick") ticked(); } }
+      );
+      await tick;
+      assert.deepEqual(messages, [`session ready: sess-${era}`, "tick"]);
+      host.abort();
+      await assert.rejects(call);
+      assert.equal(await aborted, true, "the host's cancellation must reach the delegation's signal");
+    } finally {
+      await close();
+    }
+  });
+}
+
+// Agents started through realOver. Closing a raw connection kills any still running, so a failed
+// assertion cannot leave a hung agent holding the test process open.
+const agentPids = [];
+
+// A 2026-07-28 host in raw JSON-RPC: the SDK client fails a call answered with a task.
+async function connectRaw(serverOpts) {
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const served = serveStdio(({ era }) => buildServer({ ...serverOpts, era }), { transport: serverTransport });
+  const replies = new Map();
+  const progress = [];
+  let nextId = 0;
+  clientTransport.onmessage = (m) => {
+    if (m.id != null && replies.has(m.id)) { replies.get(m.id)(m); replies.delete(m.id); }
+    else if (m.method === "notifications/progress") progress.push(m.params);
+  };
+  await clientTransport.start();
+  const send = (method, params = {}, { tasks = true } = {}) => {
+    const id = ++nextId;
+    const reply = new Promise((resolve) => replies.set(id, resolve));
+    clientTransport.send({ jsonrpc: "2.0", id, method, params: { ...params, _meta: {
+      ...params._meta,
+      [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+      [CLIENT_CAPABILITIES_META_KEY]: { extensions: tasks ? { [TASKS_EXTENSION]: {} } : {} },
+      [CLIENT_INFO_META_KEY]: { name: "raw-host", version: "1" },
+    } } });
+    return { id, reply };
+  };
+  await send("server/discover").reply;
+  return {
+    send,
+    progress,
+    call: (args = {}, { progressToken, tasks } = {}) => send("tools/call", {
+      name: "delegate",
+      arguments: { workspace: process.cwd(), spec: "x", ...args },
+      ...(progressToken != null ? { _meta: { progressToken } } : {}),
+    }, { tasks }),
+    cancelRequest: (requestId) => clientTransport.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId, reason: "test" } }),
+    close: async () => {
+      await clientTransport.close();
+      await served.close();
+      for (const pid of agentPids.splice(0)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    },
+  };
+}
+
+async function waitForTask(raw, taskId, done = (t) => t.status !== "working", timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { result, error } = await raw.send("tasks/get", { taskId }).reply;
+    if (error) throw new Error(`tasks/get ${taskId}: ${JSON.stringify(error)}`);
+    if (done(result)) return result;
+    if (Date.now() > deadline) throw new Error(`task ${taskId} still ${result.status}: ${result.statusMessage}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === "EPERM"; } };
+async function waitUntil(check, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  return check();
+}
+
+// The real runDelegate over a fixture process, recording each agent's pid.
+function realOver(stubFile, extra = {}, pids = [], registry = undefined) {
+  return (opts) => realRunDelegate({
+    ...opts,
+    handshakeMs: 10000,
+    ...extra,
+    clientFactory: (o) => {
+      const client = stubClientFactory(stubFile, registry)(o);
+      const start = client.start.bind(client);
+      client.start = async () => { const r = await start(); pids.push(client.child.pid); agentPids.push(client.child.pid); return r; };
+      return client;
+    },
+  });
+}
+
+test("a 2026-07-28 connection advertises the tasks extension and a 2025-era one does not", async () => {
+  const raw = await connectRaw({});
+  try {
+    const { result } = await raw.send("server/discover").reply;
+    assert.deepEqual(result.capabilities.extensions?.[TASKS_EXTENSION], {});
+  } finally {
+    await raw.close();
+  }
+  const { client, close } = await connectEra(undefined, {});
+  try {
+    assert.equal(client.getServerCapabilities()?.extensions, undefined);
+  } finally {
+    await close();
+  }
+});
+
+test("delegate answers a request listing the tasks extension with a task whose result matches a blocking call", async () => {
+  const raw = await connectRaw({ runDelegate: realOver("fake-acp.js"), tasks: createTaskStore() });
+  try {
+    const answers = await Promise.all([raw.call().reply, raw.call().reply]);
+    for (const { result } of answers) {
+      assert.equal(result.resultType, "task");
+      assert.match(result.taskId, /^[\x21-\x7e]{1,128}$/);
+      assert.equal(result.status, "working");
+      assert.equal(result.statusMessage, "session ready: sess-1");
+      assert.equal(result.ttlMs, null);
+      assert.equal(result.pollIntervalMs, 3000);
+    }
+    assert.notEqual(answers[0].result.taskId, answers[1].result.taskId);
+    const blocking = await raw.call({}, { tasks: false }).reply;
+    assert.equal(blocking.result.resultType, "complete");
+    for (const { result } of answers) {
+      const done = await waitForTask(raw, result.taskId);
+      assert.equal(done.status, "completed");
+      assert.deepEqual(done.result.content, blocking.result.content);
+      assert.equal(typeof done.ttlMs, "number");
+    }
+  } finally {
+    await raw.close();
+  }
+});
+
+test("a task's progress goes to the request until the task is answered, then to its statusMessage", async () => {
+  const raw = await connectRaw({ runDelegate: realOver("streaming-stub.js", { heartbeatMs: 100 }), tasks: createTaskStore() });
+  try {
+    const { result } = await raw.call({}, { progressToken: "tok" }).reply;
+    assert.equal(result.resultType, "task");
+    const beat = await waitForTask(raw, result.taskId, (t) => /^still working — /.test(t.statusMessage ?? ""));
+    assert.equal(beat.status, "working");
+    await waitForTask(raw, result.taskId);
+    assert.deepEqual(raw.progress.filter((p) => p.progressToken === "tok").map((p) => p.message), ["session ready: sess-stream"]);
+  } finally {
+    await raw.close();
+  }
+});
+
+test("cancelling a task request before its prompt is sent stops the agent and answers nothing", async () => {
+  const pids = [];
+  const raw = await connectRaw({ runDelegate: realOver("session-then-hang-stub.js", { handshakeMs: 30000 }, pids), tasks: createTaskStore() });
+  try {
+    const call = raw.call({}, { progressToken: "setup" });
+    // The stub answers session/new, then nothing: the delegation is past spawn but short of its prompt.
+    assert.ok(await waitUntil(() => raw.progress.some((p) => p.message === "session ready: sess-half-open")), "the session should open");
+    raw.cancelRequest(call.id);
+    assert.ok(await waitUntil(() => !isAlive(pids[0])), "the agent must be stopped");
+    const answered = await Promise.race([call.reply.then(() => true), new Promise((r) => setTimeout(() => r(false), 300))]);
+    assert.equal(answered, false);
+  } finally {
+    await raw.close();
+  }
+});
+
+test("an argument the agent rejects before the prompt comes back at once, not as a task", async () => {
+  const raw = await connectRaw({ runDelegate: realOver("fake-acp.js"), tasks: createTaskStore() });
+  try {
+    const { result } = await raw.call({ effort: "no-such-effort" }).reply;
+    assert.equal(result.resultType, "complete");
+    assert.equal(result.isError, true);
+  } finally {
+    await raw.close();
+  }
+});
+
+test("tasks/cancel stops the agent and leaves the task cancelled with a resume hint", async () => {
+  const pids = [];
+  const tasks = createTaskStore();
+  const finish = tasks.finish;
+  const settled = new Promise((resolve) => { tasks.finish = (...args) => { finish(...args); resolve(undefined); }; });
+  const raw = await connectRaw({ runDelegate: realOver("escalation-stub.js", {}, pids), tasks });
+  try {
+    const { result } = await raw.call().reply;
+    assert.equal(result.resultType, "task");
+    assert.equal((await raw.send("tasks/update", { taskId: result.taskId, inputResponses: { q: { action: "accept" } } }).reply).error, undefined);
+    for (const method of ["tasks/get", "tasks/update", "tasks/cancel"]) {
+      const { error } = await raw.send(method, { taskId: result.taskId }, { tasks: false }).reply;
+      assert.equal(error?.code, -32021, `${method} from a request without the extension`);
+    }
+    const ack = await raw.send("tasks/cancel", { taskId: result.taskId }).reply;
+    assert.equal(ack.error, undefined);
+    const cancelled = (await raw.send("tasks/get", { taskId: result.taskId }).reply).result;
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal(cancelled.statusMessage, "cancelled; resume with resumeSessionId sess-escalate");
+    assert.equal(typeof cancelled.ttlMs, "number");
+    assert.ok(await waitUntil(() => !isAlive(pids[0])), "the agent must be stopped");
+    await settled;
+    const ended = (await raw.send("tasks/get", { taskId: result.taskId }).reply).result;
+    assert.equal(ended.status, "cancelled");
+    assert.equal(ended.statusMessage, "cancelled; resume with resumeSessionId sess-escalate");
+    assert.equal(ended.ttlMs, cancelled.ttlMs);
+    await raw.send("tasks/cancel", { taskId: result.taskId }).reply;
+    assert.equal((await raw.send("tasks/get", { taskId: result.taskId }).reply).result.status, "cancelled");
+    for (const method of ["tasks/get", "tasks/update", "tasks/cancel"]) {
+      const { error } = await raw.send(method, { taskId: "no-such-task" }).reply;
+      assert.equal(error?.code, -32602, method);
+    }
+  } finally {
+    await raw.close();
+  }
+});
+
+test("tasks/cancel stops only its own task when two run on one session", async () => {
+  const pids = [];
+  const raw = await connectRaw({ runDelegate: realOver("escalation-stub.js", {}, pids), tasks: createTaskStore() });
+  try {
+    const [a, b] = await Promise.all([raw.call().reply, raw.call().reply]);
+    await raw.send("tasks/cancel", { taskId: a.result.taskId }).reply;
+    assert.ok(await waitUntil(() => pids.filter(isAlive).length === 1), "the cancelled task's agent must stop");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(pids.filter(isAlive).length, 1, "the other task's agent must keep running");
+    assert.equal((await raw.send("tasks/get", { taskId: b.result.taskId }).reply).result.status, "working");
+    await raw.send("tasks/cancel", { taskId: b.result.taskId }).reply;
+    assert.ok(await waitUntil(() => pids.every((pid) => !isAlive(pid))));
+  } finally {
+    await raw.close();
+  }
+});
+
+test("cancel by task id reaches only that task's run, and a finished task's id reaches none", async () => {
+  const pids = [];
+  const raw = await connectRaw({ runDelegate: realOver("escalation-stub.js", {}, pids), tasks: createTaskStore(), forceGraceMs: 50 });
+  const cancel = async (args) => payload((await raw.send("tools/call", { name: "cancel", arguments: args }).reply).result);
+  try {
+    // Two agents, each opening its own sess-escalate: one session id, two runs.
+    const [a, b] = (await Promise.all([raw.call().reply, raw.call().reply])).map((r) => r.result);
+    assert.deepEqual(await cancel({ sessionId: a.taskId, force: true }), { status: "killed", sessionId: "sess-escalate" });
+    assert.equal(pids.filter(isAlive).length, 1, "the other task's agent must keep running");
+    await waitForTask(raw, a.taskId);
+    assert.deepEqual(await cancel({ sessionId: a.taskId, force: true }), { status: "not-running", sessionId: "sess-escalate" });
+    assert.deepEqual(await cancel({ sessionId: b.taskId }), { status: "cancelled", sessionId: "sess-escalate" });
+    assert.equal((await raw.send("tasks/get", { taskId: b.taskId }).reply).result.status, "working");
+    await raw.send("tasks/cancel", { taskId: b.taskId }).reply;
+    assert.ok(await waitUntil(() => pids.every((pid) => !isAlive(pid))));
+  } finally {
+    await raw.close();
+  }
+});
+
+test("tasks/update needs its inputResponses map", async () => {
+  let finish;
+  const held = new Promise((resolve) => (finish = resolve));
+  const runDelegate = async (opts) => {
+    opts.onPromptSent?.("sess-update");
+    await held;
+    return { result: "ok", sessionId: "sess-update" };
+  };
+  const raw = await connectRaw({ runDelegate, tasks: createTaskStore() });
+  try {
+    const { result: task } = await raw.call().reply;
+    assert.equal(task.resultType, "task", JSON.stringify(task));
+    assert.equal((await raw.send("tasks/update", { taskId: task.taskId }).reply).error?.code, -32602);
+    assert.equal((await raw.send("tasks/update", { taskId: task.taskId, inputResponses: {} }).reply).error, undefined);
+    finish();
+  } finally {
+    await raw.close();
+  }
+});
+
+test("a task's id still resumes its session once the task itself is dropped", async () => {
+  let t = Date.now();
+  const pids = [];
+  const stopped = realOver("escalation-stub.js", {}, pids);
+  const resumed = realOver("fake-acp.js");
+  const tasks = createTaskStore({ now: () => t });
+  const raw = await connectRaw({ runDelegate: (opts) => (opts.resumeSessionId ? resumed : stopped)(opts), tasks });
+  try {
+    const { result: task } = await raw.call().reply;
+    await raw.send("tasks/cancel", { taskId: task.taskId }).reply;
+    assert.ok(await waitUntil(() => !isAlive(pids[0])), "the agent must be stopped");
+    t += 60 * 60 * 1000 + 1;
+    assert.equal(tasks.get(task.taskId), undefined, "the task should have been dropped");
+    const out = payload((await raw.call({ resumeSessionId: task.taskId }, { tasks: false }).reply).result);
+    assert.equal(out.sessionId, "sess-escalate");
+  } finally {
+    await raw.close();
+  }
+});
+
+test("a task's id resumes the session its run opened, after tasks/cancel stopped it", async () => {
+  const pids = [];
+  const stopped = realOver("escalation-stub.js", {}, pids);
+  const resumed = realOver("fake-acp.js");
+  const raw = await connectRaw({ runDelegate: (opts) => (opts.resumeSessionId ? resumed : stopped)(opts), tasks: createTaskStore() });
+  try {
+    const { result: task } = await raw.call().reply;
+    await raw.send("tasks/cancel", { taskId: task.taskId }).reply;
+    assert.ok(await waitUntil(() => !isAlive(pids[0])), "the agent must be stopped");
+    const out = payload((await raw.call({ resumeSessionId: task.taskId }, { tasks: false }).reply).result);
+    assert.equal(out.sessionId, "sess-escalate");
+    assert.equal(out.resumed, true);
+  } finally {
+    await raw.close();
+  }
+});
+
+test("the shutdown stops the agent of a task already answered", async () => {
+  const pids = [];
+  const registry = createChildRegistry();
+  const raw = await connectRaw({ runDelegate: realOver("escalation-stub.js", {}, pids, registry), tasks: createTaskStore() });
+  try {
+    const { result } = await raw.call().reply;
+    assert.equal(result.resultType, "task");
+    await registry.stopAll();
+    assert.ok(await waitUntil(() => !isAlive(pids[0])), "the task's agent outlived the shutdown");
+  } finally {
+    await raw.close();
+  }
+});
+
+test("a delegation that fails after its prompt completes its task with the error result", async () => {
+  const runDelegate = async ({ onSessionReady, onPromptSent }) => {
+    onSessionReady("sess-fail", { cancel: async () => {}, stop: () => true });
+    onPromptSent("sess-fail");
+    await new Promise((r) => setTimeout(r, 50));
+    throw Object.assign(new Error("agent died"), { reason: "agent-exit" });
+  };
+  const raw = await connectRaw({ runDelegate, tasks: createTaskStore() });
+  try {
+    const { result } = await raw.call().reply;
+    const done = await waitForTask(raw, result.taskId);
+    assert.equal(done.status, "completed");
+    assert.equal(done.result.isError, true);
+    assert.equal(done.result.content[0].text, "delegate failed [agent-exit]: agent died");
+  } finally {
+    await raw.close();
+  }
+});
+
+test("tasks/cancel after the turn has ended leaves the task to complete", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let turnEnded;
+  const ended = new Promise((r) => { turnEnded = r; });
+  const runDelegate = async ({ onSessionReady, onPromptSent, onTurnEnd, signal }) => {
+    onSessionReady("sess-ended", { cancel: async () => {}, stop: () => true });
+    onPromptSent("sess-ended");
+    onTurnEnd();
+    turnEnded();
+    await gate;
+    return { result: "kept", sessionId: "sess-ended", aborted: signal.aborted };
+  };
+  const raw = await connectRaw({ runDelegate, tasks: createTaskStore() });
+  try {
+    const { result } = await raw.call().reply;
+    await ended;
+    await raw.send("tasks/cancel", { taskId: result.taskId }).reply;
+    release();
+    const done = await waitForTask(raw, result.taskId);
+    assert.equal(done.status, "completed");
+    assert.deepEqual(payload(done.result), { result: "kept", sessionId: "sess-ended", aborted: false });
+  } finally {
+    await raw.close();
+  }
+});
+
+test("a 2025-era request that lists the tasks extension in _meta still gets a plain result", async () => {
+  const runDelegate = async ({ onSessionReady, onPromptSent }) => {
+    onSessionReady("sess-2025", { cancel: async () => {}, stop: () => true });
+    onPromptSent?.("sess-2025");
+    return { result: "plain", sessionId: "sess-2025" };
+  };
+  const { client, close } = await connectEra(undefined, { runDelegate, tasks: createTaskStore() });
+  try {
+    const res = await client.callTool({
+      name: "delegate",
+      arguments: { workspace: process.cwd(), spec: "x" },
+      _meta: {
+        [CLIENT_CAPABILITIES_META_KEY]: { extensions: { [TASKS_EXTENSION]: {} } },
+        [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+      },
+    });
+    assert.equal(payload(res).result, "plain");
+  } finally {
+    await close();
+  }
+});
 
 test("a finished delegation does not evict a concurrent one holding the same session id", async () => {
   // A resume can race the turn it resumes, so two live delegations can share a session id.
@@ -56,9 +513,9 @@ test("a finished delegation does not evict a concurrent one holding the same ses
     await new Promise((r) => setTimeout(r, delayMs));
     return { result: "ok", sessionId: "sess-shared" };
   };
-  const args = { spec: "task", mode: "agent", model: DEFAULT_MODEL, fast: false };
-  const slow = runDelegateTool({ args, extra: {}, runDelegate: mkDelegate(300), inFlight, seenSessions });
-  const quick = runDelegateTool({ args, extra: {}, runDelegate: mkDelegate(25), inFlight, seenSessions });
+  const args = { spec: "task", mode: "agent", model: DEFAULT_MODEL };
+  const slow = runDelegateTool({ args, ctx: {}, runDelegate: mkDelegate(300), inFlight, seenSessions });
+  const quick = runDelegateTool({ args, ctx: {}, runDelegate: mkDelegate(25), inFlight, seenSessions });
 
   await quick;
   assert.equal(inFlight.has("sess-shared"), true, "the still-running delegation must stay registered");
@@ -97,23 +554,6 @@ test("runDelegateTool tags a failure with its reason so callers need not parse p
   });
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /^delegate failed \[hard-cap\]: Session hard-cap exceeded/);
-});
-
-test('runDelegateTool passes fast through to runDelegate unchanged (post-zod-default value)', async () => {
-  const inFlight = new Map();
-  let capturedArgs;
-  const runDelegate = async (args) => {
-    capturedArgs = args;
-    return { result: "ok", stopReason: "end_turn", sessionId: "sess-y", filesReportedByEditTools: [] };
-  };
-
-  await runDelegateTool({
-    args: { spec: "test", mode: "agent", model: "composer-2.5", fast: false },
-    runDelegate,
-    inFlight,
-  });
-
-  assert.equal(capturedArgs.fast, false);
 });
 
 test('delegate tool rejects empty model before runDelegate is called', async () => {
@@ -157,7 +597,7 @@ test('delegate tool trims whitespace from model before runDelegate', async () =>
   }
 });
 
-test('delegate tool defaults model to composer-2.5 when omitted', async () => {
+test('delegate tool leaves model unset when omitted', async () => {
   const captured = [];
   const runDelegate = async (args) => {
     captured.push(args);
@@ -171,17 +611,17 @@ test('delegate tool defaults model to composer-2.5 when omitted', async () => {
   try {
     await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x", mode: "agent" } });
     assert.equal(captured.length, 1);
-    assert.equal(captured[0].model, "composer-2.5");
+    assert.equal(captured[0].model, undefined);
   } finally {
     await client.close();
   }
 });
 
-test('delegate tool defaults fast to false end-to-end when the caller omits it', async () => {
+test("delegate tool passes fast and context through, fast as false when omitted", async () => {
   const captured = [];
   const runDelegate = async (args) => {
     captured.push(args);
-    return { result: "ok", stopReason: "end_turn", sessionId: "sess-z", filesReportedByEditTools: [] };
+    return { result: "ok", sessionId: "sess-z" };
   };
   const server = buildTestServer({ runDelegate });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
@@ -189,9 +629,9 @@ test('delegate tool defaults fast to false end-to-end when the caller omits it',
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   try {
-    await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x", mode: "agent", model: "composer-2.5" } });
-    assert.equal(captured.length, 1);
-    assert.equal(captured[0].fast, false);
+    await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x", fast: true, context: " 256k " } });
+    await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x" } });
+    assert.deepEqual(captured.map((a) => [a.fast, a.context]), [[true, "256k"], [false, undefined]]);
   } finally {
     await client.close();
   }
@@ -308,7 +748,7 @@ test("server advertises instructions, output schemas, and conservative tool anno
     // SDK 1.23.0 (the declared minimum) strips `theme` when parsing initialize; newer SDKs keep it.
     const registry = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8"));
     const advertised = client.getServerVersion();
-    assert.equal(advertised.name, "cursor-delegate-mcp");
+    assert.equal(advertised.name, "grok-delegate-mcp");
     assert.equal(advertised.version, registry.version);
     assert.equal(advertised.icons.length, registry.icons.length);
     for (const [i, icon] of advertised.icons.entries()) {
@@ -318,14 +758,22 @@ test("server advertises instructions, output schemas, and conservative tool anno
       assert.deepEqual(icon.sizes, listed.sizes);
       if (icon.theme !== undefined) assert.equal(icon.theme, listed.theme);
     }
+    assert.equal(advertised.title, registry.title);
+    assert.equal(advertised.description, registry.description);
+    assert.equal(advertised.websiteUrl, registry.websiteUrl);
     // Assert the invariants a host cannot infer, not the prose carrying them: hosts that
     // never load the skill see only this string.
     const instructions = client.getInstructions();
     assert.match(instructions, /auto-approved, in every mode/);
-    assert.match(instructions, /review the git diff after every run/);
+    assert.match(instructions, /the CLI narrows ask and plan/);
+    assert.match(instructions, /review git status and the diff after every run/);
     assert.match(instructions, /filesReportedByEditTools/);
     const listed = await client.listTools();
     const tools = Object.fromEntries(listed.tools.map((tool) => [tool.name, tool]));
+    for (const tool of listed.tools) {
+      assert.ok(tool.title, `${tool.name} has no title`);
+      assert.equal(tool.annotations?.title, tool.title, tool.name);
+    }
     assert.deepEqual(Object.keys(tools).sort(), [
       "cancel",
       "checkpoint_note",
@@ -339,22 +787,24 @@ test("server advertises instructions, output schemas, and conservative tool anno
     // The description is what a host reads immediately before calling, so it must not
     // reassert the workspace confinement the instructions just denied.
     assert.match(tools.delegate.description, /every permission the agent requests, in any mode and anywhere on disk/i);
-    // Elicitation never fires (cursor-agent keeps AskQuestion off ACP), so the description
-    // must teach prose-question → resume, not sell elicitation.
-    assert.match(tools.delegate.description, /Clarifying questions arrive as prose.*resumeSessionId/i);
+    // A question ends the turn, so the description teaches questions → resume, not elicitation.
+    assert.match(tools.delegate.description, /questions arrive in questions.*resumeSessionId/i);
     assert.ok(!/uses MCP elicitation/i.test(tools.delegate.description));
-    assert.ok(tools.delegate.description.includes(DEFAULT_MODEL));
-    assert.equal(delegateInputSchema.parse({ spec: "x", workspace: "." }).model, DEFAULT_MODEL);
+    assert.equal(delegateInputSchema.parse({ spec: "x", workspace: "." }).model, undefined);
     assert.equal(delegateInputSchema.parse({ spec: "x", workspace: ".", effort: "  xhigh  " }).effort, "xhigh");
     // Required, not defaulted: the server's own cwd under npx or a plugin launch is a cache
     // directory or the user's home, and a defaulted workspace sent the agent there.
     assert.ok(!delegateInputSchema.safeParse({ spec: "x" }).success);
     assert.ok(!delegateInputSchema.safeParse({ spec: "x", workspace: "   " }).success);
     const effortDescription = tools.delegate.inputSchema.properties.effort.description;
-    assert.match(effortDescription, /Exact Cursor thinking-effort value/);
-    assert.match(effortDescription, /invalid values fail before the prompt/);
+    assert.match(effortDescription, /Exact reasoning-effort value/);
+    assert.match(effortDescription, /not on offer fails before the prompt/);
     assert.match(effortDescription, /host's own reasoning setting is unrelated/);
     assert.doesNotMatch(effortDescription, /gpt-5\.x|extra-high/);
+    // The ids on offer differ by account: a fixed list names models an account does not have.
+    const modelDescription = tools.delegate.inputSchema.properties.model.description;
+    assert.match(modelDescription, new RegExp(`${DEFAULT_MODEL.replace(".", "\\.")}.*doctor deep:true`));
+    assert.doesNotMatch(modelDescription, /composer|claude|gpt/);
     // No outputSchema on any tool: declaring one forces structuredContent alongside the text
     // block, which puts the payload in the caller's context twice.
     assert.equal(tools.delegate.outputSchema, undefined);
@@ -384,10 +834,10 @@ test("server advertises instructions, output schemas, and conservative tool anno
 test("runDelegateTool sends progress notifications when progressToken is set", async () => {
   const inFlight = new Map();
   const notifications = [];
-  const extra = {
+  const ctx = { mcpReq: {
     _meta: { progressToken: "tok-1" },
-    sendNotification: (n) => { notifications.push(n); },
-  };
+    notify: (n) => { notifications.push(n); },
+  } };
   const runDelegate = async ({ onProgress, onSessionReady }) => {
     onSessionReady("sess-p", { cancel: async () => {} });
     onProgress("tick");
@@ -396,7 +846,7 @@ test("runDelegateTool sends progress notifications when progressToken is set", a
 
   const result = await runDelegateTool({
     args: { spec: "test", mode: "agent", model: "composer-2.5" },
-    extra,
+    ctx,
     runDelegate,
     inFlight,
   });
@@ -415,7 +865,7 @@ test("runDelegateTool sends progress notifications when progressToken is set", a
 test("runDelegateTool skips progress notifications when progressToken is absent", async () => {
   const inFlight = new Map();
   let notifyCalls = 0;
-  const extra = { sendNotification: () => { notifyCalls++; } };
+  const ctx = { mcpReq: { notify: () => { notifyCalls++; } } };
   const runDelegate = async ({ onProgress, onSessionReady }) => {
     onSessionReady("sess-q", { cancel: async () => {} });
     onProgress("tick");
@@ -424,7 +874,7 @@ test("runDelegateTool skips progress notifications when progressToken is absent"
 
   const result = await runDelegateTool({
     args: { spec: "test", mode: "agent", model: "composer-2.5" },
-    extra,
+    ctx,
     runDelegate,
     inFlight,
   });
@@ -434,12 +884,12 @@ test("runDelegateTool skips progress notifications when progressToken is absent"
   assert.equal(payload(result).result, "ok");
 });
 
-test("runDelegateTool survives sendNotification failures", async () => {
+test("runDelegateTool survives notify failures", async () => {
   const inFlight = new Map();
-  const extra = {
+  const ctx = { mcpReq: {
     _meta: { progressToken: "tok-1" },
-    sendNotification: () => { throw new Error("notify failed"); },
-  };
+    notify: () => { throw new Error("notify failed"); },
+  } };
   const runDelegate = async ({ onProgress, onSessionReady }) => {
     onSessionReady("sess-r", { cancel: async () => {} });
     onProgress("tick");
@@ -448,7 +898,7 @@ test("runDelegateTool survives sendNotification failures", async () => {
 
   const result = await runDelegateTool({
     args: { spec: "test", mode: "agent", model: "composer-2.5" },
-    extra,
+    ctx,
     runDelegate,
     inFlight,
   });
@@ -458,14 +908,14 @@ test("runDelegateTool survives sendNotification failures", async () => {
 });
 
 // The sync-throwing stub above never exercised the path that fails: the SDK declares
-// sendNotification async, and a rejection settles outside the try. The assertion is the absence
+// notify async, and a rejection settles outside the try. The assertion is the absence
 // of an unhandledRejection, not the return value.
-test("runDelegateTool survives async sendNotification rejections", async () => {
+test("runDelegateTool survives async notify rejections", async () => {
   const inFlight = new Map();
-  const extra = {
+  const ctx = { mcpReq: {
     _meta: { progressToken: "tok-1" },
-    sendNotification: async () => { throw new Error("Not connected"); },
-  };
+    notify: async () => { throw new Error("Not connected"); },
+  } };
   const runDelegate = async ({ onProgress, onSessionReady }) => {
     onSessionReady("sess-s", { cancel: async () => {} });
     onProgress("tick");
@@ -478,7 +928,7 @@ test("runDelegateTool survives async sendNotification rejections", async () => {
   try {
     const result = await runDelegateTool({
       args: { spec: "test", mode: "agent", model: "composer-2.5" },
-      extra,
+      ctx,
       runDelegate,
       inFlight,
     });
@@ -735,10 +1185,12 @@ test("cancel force kills a real stub agent whose prompt never finishes", async (
   // The live MCP host serializes tool calls, so force-kill can only be exercised here: a real
   // AcpClient drives infinite-stream-stub.js (handshakes, then streams forever), and the
   // non-serializing InMemoryTransport lets cancel run while delegate is in flight.
+  let promptSent;
+  const sent = new Promise((resolve) => { promptSent = resolve; });
   const runDelegate = (opts) => realRunDelegate({
     ...opts,
+    onPromptSent: (...args) => { promptSent(true); opts.onPromptSent?.(...args); },
     clientFactory: stubClientFactory("infinite-stream-stub.js"),
-    idleMs: 0,          // no idle timeout — the stub streams steadily
     hardCapMs: 60000,   // far beyond the test, so the kill is what ends the turn
     handshakeMs: 10000,
   });
@@ -749,15 +1201,9 @@ test("cancel force kills a real stub agent whose prompt never finishes", async (
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   try {
     const delegateP = client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "stream forever" } });
-    // Poll a plain cancel until the session registers (not-found → cancelled).
-    const started = Date.now();
-    let registered = false;
-    while (Date.now() - started < 8000) {
-      const probe = await client.callTool({ name: "cancel", arguments: { sessionId: "sess-infinite" } });
-      if (payload(probe).status !== "not-found") { registered = true; break; }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(registered, "the stub session should register as in-flight");
+    // A cancel landing before the prompt ends the delegation without one, leaving nothing to kill.
+    const started = await Promise.race([sent, new Promise((r) => setTimeout(() => r(false), 8000))]);
+    assert.ok(started, "the stub session should reach its prompt");
 
     const killedAt = Date.now();
     const killRes = await client.callTool({ name: "cancel", arguments: { sessionId: "sess-infinite", force: true } });
@@ -839,15 +1285,11 @@ test("doctor tool passes deep and client info through to runDoctor", async () =>
   const runDoctor = async (opts) => {
     captured = opts;
     return {
-      plugin: { version: "test" },
-      client: {
-        name: "doctor-test-client",
-        version: "9.9",
-        capabilities: {},
-      },
+      plugin: { name: "grok-delegate-mcp", version: "test" },
+      client: { name: "doctor-test-client", version: "9.9" },
       agent: { found: true, command: "cursor-agent acp", version: "fake-agent 2.0.0" },
-      runtime: { node: "22.0.0", platform: "test", arch: "test", cwd: "/test", transport: "stdio" },
-      env: {},
+      auth: { status: "ok" },
+      warnings: [],
     };
   };
   const server = buildTestServer({ runDoctor });
@@ -856,13 +1298,14 @@ test("doctor tool passes deep and client info through to runDoctor", async () =>
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   try {
-    const res = await client.callTool({ name: "doctor", arguments: { deep: true } });
+    const res = await client.callTool({ name: "doctor", arguments: { deep: true, workspace: "/some/workspace" } });
     assert.equal(captured.deep, true);
+    assert.equal(captured.workspace, "/some/workspace");
     const info = captured.getClientInfo();
     assert.equal(info.version.name, "doctor-test-client");
     assert.equal(info.version.version, "9.9");
     assert.ok(info.capabilities, "expected client capabilities to be exposed");
-    assert.equal(payload(res).runtime.transport, "stdio");
+    assert.deepEqual(payload(res).auth, { status: "ok" });
   } finally {
     await client.close();
   }
@@ -880,8 +1323,8 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
     acp.setConfigOption = async () => {};
     acp.setMode = async () => {};
     acp.prompt = async () => {
-      acp.emit("update", { update: { sessionUpdate: "plan", entries: [{ content: { text: "not a string" } }] } });
-      acp.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { text: "implemented" } } });
+      acp.emit("update", { update: { sessionUpdate: "plan", entries: "not-an-array" } });
+      acp.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "implemented" } } });
       return { stopReason: "end_turn" };
     };
     acp.getTranscript = () => "";
@@ -900,138 +1343,9 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
     const out = payload(res);
     assert.equal(out.result, "implemented");
     assert.equal(out.sessionId, "sess-malformed");
-    assert.deepEqual(out.plan.entries, []);
-    assert.match(out.protocolWarnings[0], /plan entry 0 dropped/);
+    assert.match(out.protocolWarnings?.[0] ?? "", /plan entries dropped/);
   } finally {
     await client.close();
-  }
-});
-
-// A detached agent no longer dies with a terminal signal to this process, so the handler is what
-// keeps Ctrl-C from leaking one. win32 keeps the shared console group and installs nothing.
-// Two turns: one for the settled kill's continuation, one for the exit it schedules off that
-// continuation so the exit does not run on the settlement stack.
-const flushExit = () => new Promise((r) => setImmediate(() => setImmediate(r)));
-
-test("installSignalCleanup stops registered agents, then exits", { skip: process.platform === "win32" }, async () => {
-  const stopped = [];
-  const exited = [];
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => { stopped.push("sess-1"); return Promise.resolve(true); } } }])]]);
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, { exit: (code) => exited.push(code) });
-    process.emit("SIGINT");
-    assert.deepEqual(stopped, ["sess-1"], "the registered agent must be stopped");
-    await flushExit();
-    assert.deepEqual(exited, [130], "the handler must exit rather than swallow the signal");
-  } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
-  }
-});
-
-// The Windows kill is a separate taskkill process: a server that exits before it walks the tree
-// orphans the launcher and the agent below the shell wrapper. Exit waits for the dispatched
-// stops to settle; stop() bounds itself, so the wait cannot hang. Driven through stdin because
-// win32 installs no signal handlers.
-test("installSignalCleanup waits for the kill to settle before exiting", async () => {
-  const order = [];
-  const exited = [];
-  let settle;
-  const stop = new Promise((r) => { settle = r; });
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => { order.push("stop"); return stop; } } }])]]);
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, { exit: (code) => { order.push("exit"); exited.push(code); }, stdin });
-    stdin.emit("end");
-    await new Promise((r) => setImmediate(r));
-    assert.deepEqual(order, ["stop"], "exit must not land while the kill is still in flight");
-    settle(true);
-    await flushExit();
-    assert.deepEqual(order, ["stop", "exit"], "exit must follow the settled kill");
-    assert.deepEqual(exited, [0]);
-  } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
-  }
-});
-
-test("a second trigger during the wait exits at once", async () => {
-  const exited = [];
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => new Promise(() => {}) } }])]]);
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, { exit: (code) => exited.push(code), stdin });
-    stdin.emit("end");
-    await new Promise((r) => setImmediate(r));
-    assert.deepEqual(exited, [], "first trigger waits for the kill");
-    stdin.emit("end");
-    assert.deepEqual(exited, [0], "second trigger skips the wait");
-  } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
-  }
-});
-
-// The rejection a failed kill produces has to be observed here: an unhandled one exits the
-// server on its own, before the dispatched work is done (the discipline ebe7eab established
-// for the progress announcements).
-test("a stop that rejects on shutdown still exits and raises no unhandled rejection", async () => {
-  const exited = [];
-  const rejections = [];
-  const onRejection = (e) => rejections.push(e);
-  process.on("unhandledRejection", onRejection);
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => Promise.reject(new Error("kill failed")) } }])]]);
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, { exit: (code) => exited.push(code), stdin });
-    stdin.emit("end");
-    await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(exited, [0], "a rejected kill must not gate the exit");
-    assert.deepEqual(rejections, [], "the rejection must be observed, not unhandled");
-  } finally {
-    process.off("unhandledRejection", onRejection);
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
-  }
-});
-
-// The MCP stdio shutdown sequence is: close the server's stdin, wait for it to exit, then
-// signal. The SDK transport does not listen for EOF, so without this handler a host that shuts
-// down politely leaves the server — and any delegation still running in it — alive.
-test("installSignalCleanup stops registered agents and exits when stdin closes", async () => {
-  const stopped = [];
-  const exited = [];
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => { stopped.push("sess-1"); return Promise.resolve(true); } } }])]]);
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, { exit: (code) => exited.push(code), stdin });
-    stdin.emit("end");
-    assert.deepEqual(stopped, ["sess-1"], "the registered agent must be stopped");
-    await flushExit();
-    assert.deepEqual(exited, [0], "stdin EOF must exit rather than linger");
-  } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
   }
 });
 
@@ -1066,49 +1380,13 @@ test("a session still being resumed outlives an equally old one that was seen on
   }
 });
 
-test("shutdown records the exit code before it waits, and leaves the kill's own stack to exit", async () => {
-  // Two separate facts. The code is set in the handler because a loop that runs dry on its own
-  // still has to die with what the signal asked for, and the scheduled exit may never get a
-  // turn. The exit is scheduled because running it on the settled kill's continuation puts
-  // process teardown on that stack.
-  const codes = [];
-  const order = [];
-  let settle;
-  const stop = new Promise((r) => { settle = r; });
-  const map = new Map([["sess-1", new Set([{ client: { stop: () => stop } }])]]);
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
-  try {
-    installSignalCleanup(map, {
-      exit: () => order.push("exit"),
-      setExitCode: (code) => codes.push(code),
-      schedule: (fn) => { order.push("scheduled"); setImmediate(fn); },
-      stdin,
-    });
-    stdin.emit("end");
-    // Synchronously, while the kill is still in flight.
-    assert.deepEqual(codes, [0], "the exit code must be recorded before the wait, not after it");
-    assert.deepEqual(order, [], "nothing may exit while the kill is outstanding");
-
-    settle(true);
-    await flushExit();
-    assert.deepEqual(order, ["scheduled", "exit"], "the exit must go through the scheduler");
-  } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
-  }
-});
-
 test("a shutdown during the handshake still kills the agent it spawned", async () => {
   // The agent process exists from client.start(); its session id arrives about 3.4s later. A
   // host going away inside that window used to exit with the agent running and nothing holding
   // it — it is registered by session id, and there is no session id yet. Real stub agent, real
   // process, and the assertion is that the pid is gone.
   const inFlight = new Map();
-  const pending = new Set();
+  const registry = createChildRegistry();
   let child;
   const started = new Promise((resolve) => {
     // The stub answers nothing, so the delegation sits in initialize for the whole test.
@@ -1119,42 +1397,157 @@ test("a shutdown during the handshake still kills the agent it spawned", async (
   });
 
   const delegation = runDelegateTool({
-    args: { spec: "x", mode: "agent", workspace: process.cwd(), model: "composer-2.5", fast: false },
-    extra: {},
+    args: { spec: "x", mode: "agent", workspace: process.cwd(), model: "composer-2.5" },
+    ctx: {},
     runDelegate: (opts) => realRunDelegate({
       ...opts,
       handshakeMs: 30000,
       clientFactory: (o) => {
-        const client = stubClientFactory("handshake-hang-stub.js")(o);
+        const client = stubClientFactory("handshake-hang-stub.js", registry)(o);
         const start = client.start.bind(client);
         client.start = async () => { const r = await start(); child = client.child; return r; };
         return client;
       },
     }),
     inFlight,
-    pending,
   });
 
   await started;
   const pid = child.pid;
   assert.equal(inFlight.size, 0, "no session id yet, so the map cannot hold it");
-  assert.equal(pending.size, 1, "the handshake-stage delegation must still be reachable");
 
-  const stdin = new EventEmitter();
-  const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
   try {
-    installSignalCleanup(inFlight, { pending, exit: () => {}, setExitCode: () => {}, stdin });
-    stdin.emit("end");
+    await registry.stopAll();
     const deadline = Date.now() + 8000;
     const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
     while (Date.now() < deadline && alive()) await new Promise((r) => setTimeout(r, 50));
     assert.equal(alive(), false, "the agent spawned during the handshake outlived the shutdown");
   } finally {
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      for (const listener of process.listeners(signal)) {
-        if (!before[signal].includes(listener)) process.removeListener(signal, listener);
-      }
-    }
     await delegation.catch(() => {});
+  }
+});
+
+// Force waited out the whole grace before looking, so a caller paid 5 s for a cancel that had
+// already landed: 5011 ms live against cursor-agent on 2.8.0, with the shell command already gone.
+test("cancel with force returns as soon as the turn settles, not after the whole grace", async () => {
+  let settle;
+  const gate = new Promise((r) => { settle = r; });
+  let sessionReady;
+  const ready = new Promise((r) => { sessionReady = r; });
+  const runDelegate = async ({ onSessionReady }) => {
+    onSessionReady("sess-force-fast", { cancel: async () => { settle(); }, stop: () => {} });
+    sessionReady();
+    await gate;
+    return { result: "", stopReason: "cancelled", sessionId: "sess-force-fast" };
+  };
+  const server = buildServer({ runDelegate, forceGraceMs: 5000 });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const delegateP = client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "task" } });
+    await ready;
+    const started = Date.now();
+    const cancelRes = await client.callTool({ name: "cancel", arguments: { sessionId: "sess-force-fast", force: true } });
+    const elapsed = Date.now() - started;
+    assert.equal(payload(cancelRes).status, "cancelled");
+    assert.ok(elapsed < 1000, `force cancel took ${elapsed} ms for a turn that settled at once`);
+    await delegateP;
+  } finally {
+    await client.close();
+  }
+});
+
+test("the doctor tool passes the host's abort signal", async () => {
+  let seen;
+  const runDoctor = async ({ signal }) => {
+    seen = { signal };
+    return { plugin: { version: "x" }, client: { name: null, version: null, capabilities: {} }, agent: { found: true, command: "cursor-agent", version: null }, runtime: { node: "", platform: "", arch: "", cwd: "", transport: "stdio" }, env: {} };
+  };
+  const server = buildServer({ runDoctor });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    await client.callTool({ name: "doctor", arguments: { deep: true } });
+    assert.ok(seen.signal instanceof AbortSignal, "the host's abort signal must reach doctor");
+  } finally {
+    await client.close();
+  }
+});
+
+test("cancel rejects a blank sessionId and trims one with stray whitespace", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let sessionReady;
+  const ready = new Promise((r) => { sessionReady = r; });
+  const runDelegate = async ({ onSessionReady }) => {
+    onSessionReady("sess-padded", { cancel: async () => { release(); }, stop: () => true });
+    sessionReady();
+    await gate;
+    return { result: "", sessionId: "sess-padded" };
+  };
+  const server = buildServer({ runDelegate });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const blank = await client.callTool({ name: "cancel", arguments: { sessionId: "  " } });
+    assert.equal(blank.isError, true, JSON.stringify(blank));
+    const delegateP = client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "task" } });
+    await ready;
+    const padded = await client.callTool({ name: "cancel", arguments: { sessionId: " sess-padded\n" } });
+    assert.deepEqual(payload(padded), { status: "cancelled", sessionId: "sess-padded" });
+    assert.equal(payload(await delegateP).cancelRequested, true);
+  } finally {
+    await client.close();
+  }
+});
+
+test("delegate trims resumeSessionId and treats a blank one as none", async () => {
+  const seen = [];
+  const runDelegate = async ({ resumeSessionId }) => { seen.push(resumeSessionId); return { result: "ok", sessionId: "s" }; };
+  const server = buildServer({ runDelegate });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x", resumeSessionId: " sess-1 " } });
+    await client.callTool({ name: "delegate", arguments: { workspace: process.cwd(), spec: "x", resumeSessionId: "   " } });
+    assert.deepEqual(seen, ["sess-1", undefined]);
+  } finally {
+    await client.close();
+  }
+});
+
+for (const [era, versionNegotiation] of ERAS) {
+  test(`the tool list is not advertised as changing on a ${era}-era connection`, async () => {
+    const { client, close } = await connectEra(versionNegotiation, {});
+    try {
+      assert.equal(client.getServerCapabilities()?.tools?.listChanged, false);
+    } finally {
+      await close();
+    }
+  });
+}
+
+test("every tool rejects an unknown input instead of silently dropping it", () => {
+  const minimal = {
+    cancel: { sessionId: "s" },
+    checkpoint_note: { workspace: ".", conciseSummary: "done", nextSteps: "continue" },
+    checkpoint_read: { workspace: "." },
+    delegate: { spec: "x", workspace: "." },
+    delegate_list: {},
+    delegate_poll: { jobId: "job_x" },
+    delegate_start: { spec: "x", workspace: "." },
+    doctor: {},
+  };
+  const tools = buildServer()._registeredTools;
+  assert.deepEqual(Object.keys(tools).sort(), Object.keys(minimal).sort());
+  for (const [name, input] of Object.entries(minimal)) {
+    assert.equal(tools[name].inputSchema.safeParse(input).success, true, name);
+    const typo = tools[name].inputSchema.safeParse({ ...input, resumeThreadId: "lost" });
+    assert.equal(typo.success, false, name);
+    assert.match(typo.error.issues[0].message, /Unrecognized key/);
   }
 });

@@ -1,8 +1,6 @@
-// Everything describing the turn in progress, in one object because it has to be wiped as one:
-// session/load replays the previous turn as ordinary update frames, so anything left behind
-// leaks into the next result. Fields are declared in exactly one place, freshFields(), which is
-// also what reset() applies — a field added there is reset for free, and one that is missed is a
-// silent stale-data bug on resume.
+// The turn in progress, in one object so it can be wiped as one: session/load replays the
+// previous turn as ordinary updates. Declare every field in freshFields(), which reset() applies;
+// a field kept elsewhere leaks stale data into a resumed turn.
 
 const isTerminalToolStatus = (status) =>
   status === "completed" || status === "failed" || status === "cancelled";
@@ -42,31 +40,35 @@ function progressStream(prefix, onProgress, throttleMs) {
   };
 }
 
-// The single declaration of what a turn accumulates.
 function freshFields() {
   return {
     resultChunks: [],
-    // Text superseded by a later tool call is normally a preamble ("Inspecting the
-    // implementation."), but the rule cannot tell a preamble from the whole answer: an agent
-    // that replies and then runs one more command has its entire reply discarded, leaving the
-    // caller "" with stopReason end_turn and no error. Kept so it can be handed back when
-    // nothing survived — labelled, never blended with a real final message.
+    // Text a later tool call superseded: usually a preamble, but the whole answer when the agent
+    // replied and then ran one more command. Handed back, labelled, only when nothing followed.
     discardedResult: "",
     sawToolCall: false,
     collectingPostToolResult: false,
     activeToolCalls: new Set(),
-    // Ids observed terminal, so a stale non-terminal re-send for one is recognized and dropped
-    // instead of restarting collection — which would demote an already-collected final message
-    // to discardedResult and mislabel it pre-tool-fallback.
+    // Ids seen terminal, so a stale non-terminal re-send is dropped instead of restarting
+    // collection and demoting the collected final message.
     finishedToolCalls: new Set(),
+    // The agent's todo list: each plan update carries the whole list.
     planEntries: [],
-    planOverview: undefined,
-    planDetail: undefined,
-    // merge:false replaces the list, merge:true upserts by id. Entries always arrive complete,
-    // so a keyed set is enough — no field-level merging.
-    todos: new Map(),
-    sawTodoFrame: false,
-    touched: new Set(),
+    // The plan Grok Build sends with its request to leave plan mode, in place of prose.
+    planHandoff: undefined,
+    // What the agent asked through its question tool, which the bridge cannot answer.
+    questions: [],
+    // What the agent said before its first question. What follows answers the bridge's reply, which
+    // reads to the agent as a wish to clarify ("What would you like to clarify?", measured).
+    questionLeadIn: undefined,
+    // The text each tool call cut off, by call id: the question tool's is the lead-in to the question.
+    textBeforeTool: new Map(),
+    // Grok Build's background tasks that have not reported completing, by id, as their command.
+    backgroundTasks: new Map(),
+    // Paths from each tool call's diff blocks, by call id, until the call fails.
+    edits: new Map(),
+    // The newest tool call's id, title and path; its updates refine the title and path.
+    lastTool: null,
     lastToolLabel: null,
     sessionTitle: undefined,
   };
@@ -79,7 +81,7 @@ export function makeTurnState({ onProgress, progressThrottleMs = 2000 } = {}) {
   const state = {
     ...freshFields(),
     thoughts: progressStream("thinking: ", onProgress, progressThrottleMs),
-    messages: progressStream("Cursor: ", onProgress, progressThrottleMs),
+    messages: progressStream("Grok: ", onProgress, progressThrottleMs),
 
     reset() {
       Object.assign(state, freshFields());
@@ -96,13 +98,13 @@ export function makeTurnState({ onProgress, progressThrottleMs = 2000 } = {}) {
       state.resultChunks.length = 0;
     },
 
-    // The stream is the model's own message, bounded by its output limit; a byte cap
-    // here would hand back a partial answer as if it were the whole one.
+    // Uncapped: the model's output limit bounds it, and a cap would pass off a partial answer.
     appendResult(text) {
       state.resultChunks.push(text);
     },
 
     startTool(toolCallId, status) {
+      if (toolCallId != null && !state.textBeforeTool.has(toolCallId)) state.textBeforeTool.set(toolCallId, state.text());
       state.sawToolCall = true;
       state.collectingPostToolResult = false;
       state.resetResult();
@@ -128,8 +130,8 @@ export function makeTurnState({ onProgress, progressThrottleMs = 2000 } = {}) {
           state.finishedToolCalls.add(toolCallId);
         }
         if (state.activeToolCalls.size === 0 && !state.collectingPostToolResult) {
-          // Discard any message text emitted while tools were still running.
-          // A duplicate or late terminal update must not wipe an already-collected final message.
+          // Drops text emitted while tools ran. Guarded so a duplicate or late terminal update
+          // cannot wipe a collected final message.
           state.resetResult();
           state.collectingPostToolResult = true;
         }
@@ -140,14 +142,13 @@ export function makeTurnState({ onProgress, progressThrottleMs = 2000 } = {}) {
       }
     },
 
-    // True while a message chunk still belongs in the result: before any tool ran, or after
-    // the last one finished.
+    // A chunk belongs in the result before any tool ran or after the last one finished.
     collectingResult() {
       return !state.sawToolCall || (state.collectingPostToolResult && state.activeToolCalls.size === 0);
     },
 
     todoLabel() {
-      const entries = [...state.todos.values()].filter((t) => typeof t?.content === "string");
+      const entries = state.planEntries.filter((t) => typeof t?.content === "string");
       if (!entries.length) return null;
       const i = entries.findIndex((t) => t.status === "in_progress");
       if (i !== -1) return `todo ${i + 1}/${entries.length}: ${entries[i].content}`;
@@ -155,21 +156,46 @@ export function makeTurnState({ onProgress, progressThrottleMs = 2000 } = {}) {
       return `todos ${done}/${entries.length} complete`;
     },
 
-    recordTodos({ todos: incoming, merge }) {
-      if (!Array.isArray(incoming)) return;
-      state.sawTodoFrame = true;
-      if (merge === false) state.todos = new Map();
-      for (const t of incoming) {
-        if (t?.id === undefined || t?.id === null) continue;
-        state.todos.set(String(t.id), t);
-      }
+    recordPlan(entries) {
+      state.planEntries = entries;
       const label = state.todoLabel();
       if (label) { try { onProgress?.(label.slice(0, 200)); } catch {} }
     },
 
-    recordCreatePlan(body) {
-      if (body?.overview !== undefined) state.planOverview = body.overview;
-      if (body?.plan !== undefined) state.planDetail = body.plan;
+    recordQuestions(questions, toolCallId) {
+      for (const q of Array.isArray(questions) ? questions : []) {
+        if (typeof q?.question !== "string" || !q.question.trim()) continue;
+        // An agent that asks again in the same turn repeats itself; one copy is handed back.
+        if (state.questions.some((known) => known.question === q.question)) continue;
+        // An option's description, when the agent gives one, rides in the same string.
+        const options = (Array.isArray(q.options) ? q.options : []).filter((o) => typeof o?.label === "string")
+          .map((o) => (typeof o.description === "string" && o.description.trim() ? `${o.label} — ${o.description}` : o.label));
+        state.questions.push({ question: q.question, options, ...(q.multiSelect === true ? { multiSelect: true } : {}) });
+      }
+      if (state.questions.length && state.questionLeadIn === undefined) state.questionLeadIn = state.textBeforeTool.get(toolCallId) ?? state.text();
+    },
+
+    recordBackgroundTask(update) {
+      if (update?.sessionUpdate === "task_completed") state.backgroundTasks.delete(update.task_snapshot?.task_id);
+      const id = update?.task_id;
+      if (update?.sessionUpdate !== "task_backgrounded" || typeof id !== "string") return;
+      state.backgroundTasks.set(id, typeof update.command === "string" && update.command ? update.command.slice(0, 200) : `task ${id}`);
+    },
+
+    recordEdit(toolCallId, path) {
+      const paths = state.edits.get(toolCallId) ?? new Set();
+      state.edits.set(toolCallId, paths.add(path));
+    },
+
+    touchedPaths() {
+      return [...new Set([...state.edits.values()].flatMap((paths) => [...paths]))];
+    },
+
+    recordPlanHandoff(planContent) {
+      if (typeof planContent !== "string" || !planContent.trim()) return;
+      state.planHandoff = planContent;
+      // Text so far led up to the plan; only what the agent says after it joins the result.
+      state.resetResult();
     },
   };
   return state;

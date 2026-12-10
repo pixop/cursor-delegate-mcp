@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import process from "node:process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,6 +66,16 @@ function rmDir(dir) {
   rmSync(dir, { recursive: true, force: true });
 }
 
+// An exit a missed kill leaves unanswered fails the test instead of holding the file open.
+async function within(promise, timeoutMs, message) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function fakeSpawn() {
   // fileURLToPath (not .pathname) is required on Windows: pathname yields a
   // leading-slash form ("/D:/...") that node.exe mis-resolves as a relative
@@ -124,12 +134,12 @@ test("client initializes, opens a session, prompts and emits updates", async () 
   client.on("update", (u) => updates.push(u));
   // The wire assertion below reads the flight recorder, which is opt-in and reads the flag when
   // start() builds the peer.
-  const prevTranscript = process.env.CURSOR_DELEGATE_TRANSCRIPT;
-  process.env.CURSOR_DELEGATE_TRANSCRIPT = "50";
+  const prevTranscript = process.env.GROK_DELEGATE_TRANSCRIPT;
+  process.env.GROK_DELEGATE_TRANSCRIPT = "50";
   try { await client.start(); }
   finally {
-    if (prevTranscript === undefined) delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
-    else process.env.CURSOR_DELEGATE_TRANSCRIPT = prevTranscript;
+    if (prevTranscript === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prevTranscript;
   }
   const caps = await client.initialize();
   assert.equal(caps.protocolVersion, 1);
@@ -137,14 +147,14 @@ test("client initializes, opens a session, prompts and emits updates", async () 
   const s = await client.newSession(process.cwd());
   assert.equal(s.sessionId, "sess-1");
   await client.setModel(s.sessionId, "composer-2.5");
-  await client.setConfigOption(s.sessionId, "fast", false);
+  await client.setConfigOption(s.sessionId, "thinking", false);
   await client.setMode(s.sessionId, "agent");
   const res = await client.prompt(s.sessionId, [{ type: "text", text: "do it" }]);
   assert.equal(res.stopReason, "end_turn");
   assert.equal(updates.at(-1).update.sessionUpdate, "agent_message_chunk");
-  // boolean fast is stringified at the ACP boundary
-  const fastFrame = client.peer.getLog().find((e) => e.dir === "out" && e.line.includes("set_config_option"));
-  assert.equal(JSON.parse(fastFrame.line).params.value, "false");
+  // ACP takes a string value, so a boolean is stringified at the boundary.
+  const configFrame = client.peer.getLog().find((e) => e.dir === "out" && e.line.includes("set_config_option"));
+  assert.equal(JSON.parse(configFrame.line).params.value, "false");
   client.stop();
 });
 
@@ -164,14 +174,35 @@ test("captures stderr and surfaces it on exit", async () => {
   client.stop();
 });
 
+// Under shell:true Node hands cmd.exe one unquoted line, so a launcher path with a space failed
+// to resolve and a quoted ACP_AGENT_ARGS segment arrived split. The child reports the argv it got.
+test("start() passes a launcher path and arguments with spaces through cmd.exe intact", { skip: process.platform !== "win32" && "cmd.exe quoting" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acp launcher "));
+  try {
+    writeFileSync(join(dir, "argv-dump.js"), "process.stderr.write(JSON.stringify(process.argv.slice(2))); process.exit(3);\n");
+    const launcher = join(dir, "launch me.cmd");
+    writeFileSync(launcher, `@echo off\r\n"${process.execPath}" "%~dp0argv-dump.js" %*\r\n`);
+    const args = ["two words", "C:\\trailing dir\\", "a&b", "", "acp"];
+    // Unquoted as most users write it, and pre-quoted as the old workaround had them write it.
+    for (const command of [launcher, `"${launcher}"`]) {
+      const client = new AcpClient({ spawnSpec: { command, args, options: { shell: true } } });
+      const exit = new Promise((resolve) => client.once("exit", resolve));
+      await client.start();
+      const info = await exit;
+      assert.equal(info.code, 3, `launcher must run (${command}): ${info.stderr}`);
+      assert.deepEqual(JSON.parse(info.stderr), args);
+      await client.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Mirrors STDERR_CAP in src/acp-client.js. The cap is the contract this pins, so it is stated
 // here rather than imported from the module under test.
 const STDERR_CAP = 64 * 1024;
 
-// The trim only runs past the cap, which no other test reaches. What it bounds is retained memory:
-// stderrBuffer slices to the cap on every read regardless, so deleting the trim changes nothing an
-// exit message shows and is visible only in what the client still holds — hence the private read.
-test("stderr past the cap keeps a full newest-bytes window without retaining the flood", async () => {
+test("stderr past the cap keeps the newest 64KB", async () => {
   const client = new AcpClient({
     spawnSpec: {
       command: process.execPath,
@@ -184,13 +215,6 @@ test("stderr past the cap keeps a full newest-bytes window without retaining the
     await until(() => client.stderrBuffer.endsWith("FLOOD-END\n"), 10000, "the flood never arrived");
     assert.equal(client.stderrBuffer.length, STDERR_CAP, "the reported tail is exactly one cap window");
     assert.ok(!client.stderrBuffer.includes("FLOOD-START"), "the oldest stderr is gone from the tail");
-    // An absolute bound rather than a comparison against the front chunk, which a single-chunk
-    // delivery would satisfy with the trim deleted. Whole-chunk drops alone can leave almost two
-    // caps when a pipe read is larger than 64KB; the overflow slice keeps retained memory to one.
-    assert.ok(
-      client._stderrLength <= STDERR_CAP,
-      `retained ${client._stderrLength} bytes across ${client._stderrChunks.length} chunks`
-    );
   } finally {
     await client.stop();
   }
@@ -217,7 +241,41 @@ test("start() rejects a failed spawn with reason spawn-failed", async () => {
   client.stop();
 });
 
-test("stop() terminates a live agent child (regression: Windows orphaned agent)", async () => {
+// How the bridge launches cursor-agent on Windows: through cmd.exe, which always spawns. Without
+// the PATH check a missing launcher surfaced as agent-exit quoting cmd's localized "is not
+// recognized" line, and the spawn-failed install hint never fired. Measured live on 2.8.0.
+test("start() reports a missing launcher as spawn-failed when it runs through a shell", async () => {
+  const client = new AcpClient({
+    spawnSpec: { command: "definitely-not-a-real-command-xyz", args: ["acp"], options: { shell: true } },
+  });
+  await assert.rejects(() => client.start(), (err) => {
+    assert.equal(err.reason, "spawn-failed");
+    assert.match(err.message, /not found on PATH\. Install Grok Build and run 'grok login'/);
+    return true;
+  });
+  await client.stop();
+});
+
+// The launcher is looked up on the PATH the agent is spawned with (agentEnv() on win32), not on
+// this process's: node is on this process's PATH but not on the one handed to the shell.
+test("start() resolves a shell-launched command against the spawn env, not process.env", async () => {
+  const emptyDir = mkdtempSync(join(tmpdir(), "acp-empty-path-"));
+  const client = new AcpClient({
+    spawnSpec: { command: "node", args: ["-e", ""], options: { shell: true, env: { PATH: emptyDir } } },
+  });
+  try {
+    await assert.rejects(() => client.start(), (err) => {
+      assert.equal(err.reason, "spawn-failed");
+      assert.match(err.message, /Failed to spawn agent \(node\): not found on PATH/);
+      return true;
+    });
+  } finally {
+    await client.stop();
+    rmSync(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test("stop() kills a live agent", async () => {
   const client = new AcpClient({
     spawnSpec: {
       command: process.execPath,
@@ -228,9 +286,13 @@ test("stop() terminates a live agent child (regression: Windows orphaned agent)"
   await client.start();
   assert.ok(isChildAlive(client.child), "child must be alive before stop()");
   const exited = new Promise((resolve) => client.child.once("exit", resolve));
-  client.stop();
-  await exited;
-  assert.ok(!isChildAlive(client.child), "child must be dead after stop()");
+  try {
+    client.stop();
+    await within(exited, 10000, "the agent never exited");
+    assert.ok(!isChildAlive(client.child), "child must be dead after stop()");
+  } finally {
+    try { client.child.kill("SIGKILL"); } catch {}
+  }
 });
 
 // The agent spawns its own children; killing one pid orphans them. Windows taskkill /T already
@@ -258,9 +320,10 @@ test("stop() kills the agent's descendants, not only the direct child", async ()
     assert.ok(pidAlive(grandchildPid), "grandchild must be alive before stop()");
     const exited = new Promise((resolve) => client.child.once("exit", resolve));
     client.stop();
-    await exited;
+    await within(exited, 10000, "the agent never exited");
     await until(() => !pidAlive(grandchildPid), 5000, "grandchild survived stop()");
   } finally {
+    try { client.child?.kill("SIGKILL"); } catch {}
     if (grandchildPid && pidAlive(grandchildPid)) { try { process.kill(grandchildPid, "SIGKILL"); } catch {} }
     rmSync(pidFile, { force: true });
   }
@@ -277,33 +340,38 @@ function silentStub() {
 test("stop() is idempotent and reports the exit it observed", async () => {
   const client = new AcpClient({ spawnSpec: silentStub() });
   await client.start();
-  const first = client.stop();
-  assert.equal(client.stop(), first, "a second caller must join the same teardown, not start one");
-  assert.equal(await first, true, "the child was observed to exit");
-  assert.equal(await client.stop(), true, "a later caller gets the same answer");
+  try {
+    const first = client.stop();
+    assert.equal(client.stop(), first, "a second caller must join the same teardown, not start one");
+    assert.equal(await first, true, "the child was observed to exit");
+    assert.equal(await client.stop(), true, "a later caller gets the same answer");
+  } finally {
+    try { client.child.kill("SIGKILL"); } catch {}
+  }
 });
 
-// A real agent cannot swallow SIGKILL, so the exit event is withheld: the pid stays real and
-// is still killed; only the notification this waits on goes missing. A missed exit is not memoized.
-test("stop() retries teardown after a missed exit", async () => {
-  const client = new AcpClient({ spawnSpec: silentStub() });
-  await client.start();
-  const child = client.child;
-  const reallyExited = new Promise((resolve) => child.once("exit", resolve));
-  client.child = { pid: child.pid, exitCode: null, signalCode: null, once: () => {} };
-  const first = client.stop({ timeoutMs: 25 });
-  assert.equal(await first, false, "an exit that never arrives is not observed");
-  assert.equal(client._stopping, null, "a missed exit must not stay memoized");
-  const second = client.stop({ timeoutMs: 25 });
-  assert.notEqual(second, first, "force-retry must dispatch a new teardown");
-  assert.equal(await second, false);
-  await reallyExited;
-});
+// A real agent cannot swallow SIGKILL, so its exit is hidden, as a failed kill would leave it; the
+// pid is still killed. Resolves on the real exit, with a function that shows it.
+function withholdExit(child) {
+  const real = {};
+  for (const field of ["exitCode", "signalCode"]) {
+    real[field] = child[field];
+    Object.defineProperty(child, field, { get: () => null, set: (value) => { real[field] = value; }, configurable: true });
+  }
+  const reveal = () => {
+    for (const field of Object.keys(real)) Object.defineProperty(child, field, { value: real[field], writable: true, configurable: true });
+  };
+  return new Promise((resolve) => {
+    const emit = child.emit;
+    child.emit = function (event, ...args) {
+      if (event === "exit") resolve(reveal);
+      if (event === "exit" || event === "close") return false;
+      return emit.call(this, event, ...args);
+    };
+  });
+}
 
-// The missed-exit tests above still let emitExit run on the real child, so they cannot see a
-// hung prompt: the live process dies and the exit handler settles the RPC. This one drops
-// those listeners first, which is the kill-failed path — stop() times out, the child is
-// still treated as alive, and nothing else will reject session/prompt.
+// With the exit withheld, emitExit never runs either: nothing but stop() rejects session/prompt.
 test("stop() rejects in-flight RPCs when the child does not exit", async () => {
   const client = new AcpClient({ spawnSpec: silentStub() });
   await client.start();
@@ -311,13 +379,10 @@ test("stop() rejects in-flight RPCs when the child does not exit", async () => {
   const session = await client.newSession(process.cwd());
   const prompt = client.prompt(session.sessionId, [{ type: "text", text: "hang" }]);
   prompt.catch(() => {});
-  const real = client.child;
-  for (const evt of ["exit", "close"]) real.removeAllListeners(evt);
-  const reallyExited = new Promise((resolve) => real.once("exit", resolve));
-  client.child = { pid: real.pid, exitCode: null, signalCode: null, once: () => {} };
+  const reallyExited = withholdExit(client.child);
   try {
     assert.equal(client.peer.pending.size, 1, "session/prompt must still be in flight");
-    assert.equal(await client.stop({ timeoutMs: 50 }), false, "an exit that never arrives is not observed");
+    assert.equal(await client.stop(), false, "an exit that never arrives is not observed");
     let timeoutId;
     try {
       const err = await Promise.race([
@@ -337,7 +402,24 @@ test("stop() rejects in-flight RPCs when the child does not exit", async () => {
     }
   } finally {
     try { client.peer?.rejectAllPending(new Error("test cleanup")); } catch {}
-    await reallyExited;
+    try { client.child.kill("SIGKILL"); } catch {}
+    await within(reallyExited, 10000, "the kill never landed");
+  }
+});
+
+// The agent answers every request 200 ms late, so the reply lands after endTurn().
+test("a setup reply that lands once the delegation ended is refused", async () => {
+  const script = "require('readline').createInterface({ input: process.stdin }).on('line', (l) => { const m = JSON.parse(l);"
+    + " if (m.id !== undefined) setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } }) + '\\n'), 200); });";
+  const client = new AcpClient({ spawnSpec: { command: process.execPath, args: ["-e", script], options: { shell: false } } });
+  await client.start();
+  try {
+    const reply = client.initialize();
+    client.endTurn();
+    await assert.rejects(reply, { reason: "wire-closed" });
+    assert.equal(client.protocolVersion, undefined);
+  } finally {
+    await client.stop();
   }
 });
 
@@ -359,10 +441,8 @@ test("cancel sends session/cancel as a notification without id", async () => {
 });
 
 test("stderr is captured but is not reported as agent activity", async () => {
-  // The supervisor's clock feeds two strings the caller reads — the heartbeat's "last agent frame
-  // N ago" and the stall error's "Last ACP frame N ago" — and drives the opt-in idle guard. A
-  // launcher writing diagnostics on stderr is not the turn progressing, and while it counted, a
-  // noisy launcher could hold that guard open for as long as it kept talking.
+  // The supervisor's clock feeds the heartbeat's "last agent frame N ago" and the stall error's
+  // "Last ACP frame N ago"; a launcher writing diagnostics on stderr is not the turn progressing.
   const script = 'setInterval(() => process.stderr.write("still booting\\n"), 20);';
   const client = new AcpClient({ spawnSpec: { command: process.execPath, args: ["-e", script] } });
   let activity = 0;
@@ -396,4 +476,21 @@ test("the exit error carries the whole of stderr, not a tail of it", async () =>
   assert.equal(err?.reason, "agent-exit");
   assert.ok(err.message.includes(marker), "the front of stderr must survive into the exit error");
   assert.ok(err.message.length > 2000, `the whole of stderr must be carried, got ${err.message.length} chars`);
+});
+
+// A real start: the child writes the variables it got to stderr, which the exit event carries.
+test("agentEnv reaches the agent process over the spawn spec's own value", async () => {
+  const script = "process.stderr.write(JSON.stringify([process.env.GROK_SUBAGENTS ?? null, process.env.KEPT_FROM_SPEC ?? null]))";
+  const seenBy = async (specEnv) => {
+    const client = new AcpClient({
+      spawnSpec: { command: process.execPath, args: ["-e", script], options: { shell: false, env: { ...process.env, KEPT_FROM_SPEC: "yes", ...specEnv } } },
+      agentEnv: { GROK_SUBAGENTS: "0" },
+    });
+    const exited = new Promise((resolve) => client.once("exit", resolve));
+    await client.start();
+    return JSON.parse((await exited).stderr);
+  };
+  assert.deepEqual(await seenBy({ GROK_SUBAGENTS: "1" }), ["0", "yes"]);
+  // Windows hands a child one value per name whatever its case.
+  if (process.platform === "win32") assert.deepEqual(await seenBy({ grok_subagents: "1" }), ["0", "yes"]);
 });

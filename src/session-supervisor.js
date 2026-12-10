@@ -1,35 +1,29 @@
 import { makeError } from "./errors.js";
 
+export const DEFAULT_HARD_CAP_MS = 6 * 60 * 60 * 1000;
+
 export class SessionSupervisor {
   constructor(client, {
     handshakeMs = 60000,
-    hardCapMs = 3600000,
-    idleMs = 0,
+    hardCapMs = DEFAULT_HARD_CAP_MS,
   } = {}) {
     this.client = client;
     this.handshakeMs = handshakeMs;
     this.hardCapMs = hardCapMs;
-    // Mid-turn idle detection is opt-in and off by default. cursor-agent emits no ACP
-    // frames while a shell command runs, so silence during a prompt turn says nothing
-    // about liveness: a probe measured 26.9s of dead wire for a healthy 20s command.
-    this.idleMs = idleMs > 0 ? idleMs : 0;
     this.sessionId = null;
     this.lastActivityAt = Date.now();
-    this._idleTimer = null;
     this._handshakeTimer = null;
     this._hardCapTimer = null;
     this._armed = false;
     this._settled = false;
     this._promptStarted = false;
     this._guardReject = null;
-    this._onActivity = () => {
-      this.lastActivityAt = Date.now();
-      this._resetIdle();
-    };
+    this._onActivity = () => { this.lastActivityAt = Date.now(); };
+    this._onSetupCancel = () => this._trip("cancelled-in-setup", "cancelled before the prompt was sent");
     this._onExit = (info) => {
       this._trip(
         "agent-exit",
-        // Kept whole, for the reason acp-client.js states where it builds the same message.
+        // stderr kept whole, as in acp-client.js.
         `agent exited (code=${info.code}${info.signal ? ", signal=" + info.signal : ""})${info.stderr ? ": " + String(info.stderr) : ""}`
       );
     };
@@ -37,6 +31,11 @@ export class SessionSupervisor {
 
   setSessionId(sessionId) {
     this.sessionId = sessionId;
+  }
+
+  // True once decided (a trip or the work's end); work still running after a trip reads it to stop.
+  get settled() {
+    return this._settled;
   }
 
   msSinceActivity() {
@@ -48,6 +47,7 @@ export class SessionSupervisor {
     this._armed = true;
     this.client.on("activity", this._onActivity);
     this.client.on("exit", this._onExit);
+    this.client.on("cancelled-in-setup", this._onSetupCancel);
     this._hardCapTimer = setTimeout(() => {
       this._trip("hard-cap", `Session hard-cap exceeded after ${this.hardCapMs}ms`);
     }, this.hardCapMs);
@@ -56,15 +56,12 @@ export class SessionSupervisor {
     }, this.handshakeMs);
   }
 
-  // The handshake is strict request/response, so silence there is real evidence of a
-  // wedged agent. Once the prompt is in flight that stops being true, and the deadline
-  // must come off.
+  // Silence in the request/response handshake means a wedged agent; during the prompt it does not.
   promptStarted() {
     if (this._promptStarted) return;
     this._promptStarted = true;
     clearTimeout(this._handshakeTimer);
     this._handshakeTimer = null;
-    this._resetIdle();
   }
 
   disarm() {
@@ -72,25 +69,15 @@ export class SessionSupervisor {
     this._armed = false;
     this.client.off("activity", this._onActivity);
     this.client.off("exit", this._onExit);
-    clearTimeout(this._idleTimer);
+    this.client.off("cancelled-in-setup", this._onSetupCancel);
     clearTimeout(this._handshakeTimer);
     clearTimeout(this._hardCapTimer);
-    this._idleTimer = null;
     this._handshakeTimer = null;
     this._hardCapTimer = null;
   }
 
-  _resetIdle() {
-    clearTimeout(this._idleTimer);
-    this._idleTimer = null;
-    if (!this.idleMs || !this._promptStarted || !this._armed || this._settled) return;
-    this._idleTimer = setTimeout(() => {
-      this._trip("idle-timeout", `Session idle timeout after ${this.idleMs}ms`);
-    }, this.idleMs);
-  }
-
   abort() {
-    this._trip("aborted", "delegation aborted by MCP host");
+    this._trip("aborted", "delegation aborted by MCP host.");
   }
 
   _trip(reason, message) {
@@ -98,9 +85,11 @@ export class SessionSupervisor {
     this._settled = true;
     this.disarm();
     const err = makeError(reason, message);
-    if (reason === "idle-timeout" || reason === "handshake-timeout" || reason === "hard-cap" || reason === "aborted") {
+    if (reason === "handshake-timeout" || reason === "hard-cap" || reason === "aborted") {
       if (this.sessionId) { try { this.client.cancel(this.sessionId); } catch {} }
     }
+    // Closed whether or not a session opened, so setup orphaned by this trip cannot still prompt.
+    try { this.client.endTurn?.(); } catch {}
     this._guardReject?.(err);
   }
 

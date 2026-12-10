@@ -156,6 +156,7 @@ export function createCheckpointStore(opts = {}) {
    *   timer?: ReturnType<typeof setInterval>,
    *   lastProgressDiskAt: number,
    *   settled: boolean,
+   *   finalStatus?: string,
    *   handoff?: { conciseSummary?: string, nextSteps?: string, notedAt?: string, jobId?: string },
    * }>} */
   const active = new Map();
@@ -190,6 +191,7 @@ export function createCheckpointStore(opts = {}) {
     } catch {}
     job.handoff = existingHandoff;
 
+    /** @type {Record<string, any>} */
     const record = {
       ...baseRecord(job),
       jobStatus: job.settled ? job.finalStatus : "running",
@@ -228,6 +230,7 @@ export function createCheckpointStore(opts = {}) {
     if (extra.sessionId) job.sessionId = extra.sessionId;
     if (extra.progress) job.progress = extra.progress;
     const filePath = fileFor(job.workspaceRealpath);
+    /** @type {Record<string, any>} */
     const record = {
       ...baseRecord(job),
       jobStatus: finalStatus,

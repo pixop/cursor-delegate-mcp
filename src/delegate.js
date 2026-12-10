@@ -1,56 +1,46 @@
 import process from "node:process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { statSync, realpathSync } from "node:fs";
-// Async: a sync read on the server's only thread stalls every other in-flight delegation and
-// its progress stream. The statSync calls below stay sync — they are argument validation and
-// run before the spawn.
+import { existsSync, statSync, realpathSync } from "node:fs";
+// Async: a sync read would stall every other delegation on this thread. The statSync calls stay
+// sync: they validate arguments before the spawn.
 import { readFile } from "node:fs/promises";
 import { AcpClient } from "./acp-client.js";
 import { resolveWorkspacePath } from "./checkpoint.js";
-import { SessionSupervisor } from "./session-supervisor.js";
+import { DEFAULT_HARD_CAP_MS, SessionSupervisor } from "./session-supervisor.js";
 import { normalizeAgentReportedFiles } from "./agent-reported-files.js";
 import { makeTurnState } from "./turn-state.js";
 import { makeError } from "./errors.js";
-import { PLAN_PRIORITIES, PLAN_STATUSES, TODO_STATUSES } from "./acp-enums.js";
-import { effortSettings, optionsFrom, resolveEffort, unsupportedWarning } from "./model-options.js";
+import { PLAN_PRIORITIES, PLAN_STATUSES } from "./acp-enums.js";
+import { effortSettings, isThoughtLevel, optionsFrom, resolveEffort } from "./model-options.js";
 import { transcriptFrames } from "./jsonrpc.js";
+import { DEFAULT_MODEL, delegateEnvMs, isCursorEngine } from "./engine-profile.js";
 
-export const DEFAULT_MODEL = "composer-2.5";
-// The one advertised id the agent resolves to a different model ("Auto"), so it is the one id
-// whose served model has to be read back off a config reply for effectiveModel.
-const ROUTED_MODEL = "default";
+export { DEFAULT_MODEL };
+const EFFORT_SETTING = "reasoning_effort";
+// One token, so a caller's value cannot add a setting of its own to a model id.
+const SETTING_VALUE = /^[\w.-]+$/;
 export const DEFAULT_HANDSHAKE_MS = 60000;
-export const DEFAULT_HEARTBEAT_MS = 30000;
+const DEFAULT_HEARTBEAT_MS = 30000;
 
-// Malformed values fall back to the default rather than failing the call. Only a positive value
-// counts, so a blank var (Number("") is 0) cannot arm a zero-length deadline. The idle guard's
-// documented 0 comes from its own fallback being 0, not from an env value.
-function envMs(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined) return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
+// A malformed or non-positive value falls back to the default, so a blank var (Number("") is 0)
+// cannot arm a zero-length deadline.
 
 function fmtDuration(ms) {
   const s = Math.round(ms / 1000);
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
 }
 
-// A blank spec spins up a live session that only replies "No prompt content provided" —
-// a billed turn for nothing. Reject it before the spawn, like a bad workspace.
+// A blank spec costs a billed turn that only replies "No prompt content provided".
 function assertSpec(spec) {
   if (typeof spec === "string" && spec.trim() === "") {
     throw makeError("invalid-spec", "spec is empty. Provide a task brief.");
   }
 }
 
-// Named, never defaulted: under npx or a plugin launch the server's own cwd is a cache directory
-// or the user's home, so a defaulted workspace put an auto-approved agent to work on a tree
-// nobody asked about while every layer reported success. And without the existence check the
-// agent's first write creates the directory, so a typo spawns a parallel empty tree. Same check
-// contextFiles applies.
+// Required, never defaulted: under npx or a plugin launch the server's cwd is a cache directory or
+// the user's home, where an auto-approved agent would then work. Must exist, or the agent's first
+// write turns a typo into a new empty tree.
 function assertWorkspace(workspace) {
   if (typeof workspace !== "string" || workspace.trim() === "") {
     throw makeError("invalid-workspace", "workspace is required. Name the directory the agent should work in.");
@@ -73,19 +63,15 @@ const IMAGE_MIME = {
 // Base64 inflates by a third and every byte lands in the prompt, unlike a link.
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-// A resource_link hands the agent a path, not the file's bytes, so a large brief costs prompt
-// space only for what the agent opens. Images have no such form — they go inline. Both are
-// measured working, including links outside the workspace. Two rules from that probe:
-//   - gate images on the advertised capability: cursor-agent accepts unsupported blocks without
-//     error (embeddedContext:false raises nothing), so an ungated image vanishes silently;
-//   - report anything skipped — a dropped attachment is otherwise invisible.
+// A resource_link hands the agent a path, so a file costs prompt space only if opened; it works
+// outside the workspace too. Images have no such form and go inline, gated on the advertised
+// capability: cursor-agent drops an unsupported block without error. Every skip is reported.
 async function buildContextBlocks(contextFiles, workspace, client, warnings) {
   const blocks = [];
   // A glob plus an explicit path can resolve to one file; sending it twice wastes prompt space.
   const seen = new Set();
-  // Grouped, not one warning per file: a wrong workspace misses every attachment at once, and a
-  // line each would repeat the same root N times for one root cause. The other skip reasons stay
-  // per-entry — they are individually distinct and never arrive in bulk.
+  // One warning for every miss, since a wrong workspace misses them all at once. Other skip
+  // reasons are reported per entry.
   const notFound = [];
   const root = path.resolve(workspace || process.cwd());
   const identKey = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
@@ -144,41 +130,71 @@ async function buildContextBlocks(contextFiles, workspace, client, warnings) {
   return blocks;
 }
 
-// Only a session the agent does not have justifies a fresh one; falling back on anything else
-// runs the task without the context the caller asked for. Code and wording together, never
-// either: 2026.08.11 returns -32602 `Session "<id>" not found` when it is missing, but -32603
-// `Failed to load session "<id>": <cause>` when restore fails, and that cause can carry the
-// same words. A missed match costs a recoverable resume-failed; a false match costs a silent turn.
+// Only a missing session justifies a fresh one. Code and wording together: 2026.08.11 returns
+// -32602 `Session "<id>" not found` when missing, but -32603 `Failed to load session "<id>": <cause>`
+// when restore fails, and the cause can carry the same words. A missed match costs a recoverable
+// resume-failed; a false one, a turn run without the caller's context.
 function isMissingSession(err) {
+  // Grok Build 2.0.6: -32603 FS_NOT_FOUND. A load from another existing directory succeeds
+  // (measured), and the workspace was checked, so the path it cannot find is the session's.
+  if (err?.code === -32603 && err?.dataCode === "FS_NOT_FOUND") return true;
   const message = err?.message || "";
   return err?.code === -32602
     && /\bsession\b/i.test(message)
     && /\bnot found\b|\bdoes not exist\b|\bunknown session\b|\bno such session\b/i.test(message);
 }
 
+// The request and code of an error the agent answered with, as " (session/new JSON-RPC -32603)"; else "".
+function rpcNote(err) {
+  if (err?.reason || typeof err?.code !== "number") return "";
+  return ` (${err.method ? `${err.method} ` : ""}JSON-RPC ${err.code})`;
+}
+
 async function openSession(client, resumeSessionId, workspace) {
   if (!resumeSessionId) return client.newSession(workspace);
   try {
     await client.loadSession(resumeSessionId, workspace);
-    return { sessionId: resumeSessionId }; // load does not echo sessionId
   } catch (err) {
     if (!isMissingSession(err)) {
       throw makeError(
         "resume-failed",
-        `session ${resumeSessionId} could not be loaded: ${err?.message || String(err)}.`
+        `session ${resumeSessionId} could not be loaded: ${err?.message || String(err)}${rpcNote(err)}.`
         + ` The session was not resumed and no fresh session was started — retry, or omit`
         + ` resumeSessionId to start fresh deliberately.`
       );
     }
-    // Starting fresh is right, but silently doing so leaves the caller unable to tell a
-    // stale id from a typo'd one — keep why the load failed.
-    const fresh = await client.newSession(workspace);
-    return { ...fresh, resumeError: err?.message || String(err) };
+    return { ...(await client.newSession(workspace)), resumeMissed: true };
   }
+  // Grok Build opens a loaded session in the folder it was started in, whatever cwd the load
+  // names (measured), so a turn would run where the caller did not point it.
+  const opened = client.sessionCwd;
+  if (typeof opened === "string" && opened && !sameDirectory(opened, workspace)) {
+    throw makeError(
+      "resume-workspace-mismatch",
+      existsSync(opened)
+        ? `session ${resumeSessionId} belongs to ${opened} and opens there, not in ${workspace}.`
+          + ` Resume it with workspace ${opened}, or omit resumeSessionId to start fresh in ${workspace}.`
+        : `session ${resumeSessionId} belongs to ${opened}, which no longer exists.`
+          + ` Omit resumeSessionId to start fresh in ${workspace}.`
+    );
+  }
+  return { sessionId: resumeSessionId }; // load does not echo sessionId
 }
 
-// session/new reports the models the agent actually offers. Reject an unknown id here,
-// where the real list can be named, rather than letting set_model fail without it.
+// One directory under two spellings: a link, a trailing separator, or on win32 letter case, an
+// 8.3 short name or the \\?\ long-path prefix (\\?\UNC\ for a share). The native realpath
+// expands a short name; the prefix is stripped for a folder that no longer exists.
+export function sameDirectory(a, b) {
+  const canonical = (p) => {
+    let real;
+    const plain = p.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+    try { real = realpathSync.native(plain); } catch { real = path.resolve(plain); }
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  };
+  return canonical(a) === canonical(b);
+}
+
+// Rejected here, where session/new's model list can be named; set_model's own error does not.
 // Agents that report no list are left alone.
 function assertKnownModel(client, model) {
   const available = client?.sessionModels?.availableModels;
@@ -188,56 +204,59 @@ function assertKnownModel(client, model) {
   throw makeError("unknown-model", `Unknown model ${JSON.stringify(model)}. This agent offers: ${ids.join(", ")}.`);
 }
 
-// A model's config options are not discoverable up front (session/new reports only the default
-// model's; set_model returns nothing), so probe by asking and read the rejection. Both -32602s
-// are measured: "Unknown model config option: X" means no such knob — report and carry on;
-// "Invalid value for X: Y" is a caller error and must propagate.
-// res echoes the now-current model's configOptions — the only place the served model id appears.
+// Options are not discoverable up front (session/new reports only the default model's; set_model
+// returns no list), so probe and read the rejection. Measured -32602s: "Unknown [model] config
+// option: X" (Cursor CLI with, Grok Build without) is no such knob; "Invalid value for X: Y" propagates.
 async function applyConfig(client, sessionId, configId, value) {
   try {
     const res = await client.setConfigOption(sessionId, configId, value);
     return { unsupported: false, res };
   } catch (err) {
-    if (err?.code !== -32602 || !/unknown model config option/i.test(err?.message || "")) throw err;
+    if (err?.code !== -32602 || !/unknown (?:model )?config option/i.test(err?.message || "")) throw err;
     return { unsupported: true };
   }
 }
 
-// The resolved model appears only in a set_config_option reply's configOptions (set_model
-// returns nothing). Absent for models that reject every option sent — the field then stays off.
-// session/new and session/load both report the values the session opens with, which is what makes
-// a config round-trip skippable: the bridge can see it would set what is already set.
-function configOptionValue(configOptions, id) {
-  const opt = (Array.isArray(configOptions) ? configOptions : []).find((o) => o?.id === id);
-  return typeof opt?.currentValue === "string" ? opt.currentValue : undefined;
+// With no model named: on a resume the model the session ran on, which the load reply reports
+// (measured); otherwise the default where the account offers it, else the model the session opened on.
+function chooseModel(client, model, resumed) {
+  const ids = (client?.sessionModels?.availableModels ?? []).map((m) => m?.modelId);
+  if (model !== undefined && /[[\]]/.test(model)) {
+    throw makeError("unknown-model", `Unknown model ${JSON.stringify(model)}: pass the bare id, and its settings as effort, fast and context.${ids.length ? ` This agent offers: ${ids.join(", ")}.` : ""}`);
+  }
+  if (model !== undefined) {
+    assertKnownModel(client, model);
+    return model;
+  }
+  const current = client?.sessionModels?.currentModelId;
+  if (resumed && typeof current === "string" && current && (!ids.length || ids.includes(current))) return current;
+  return ids.length && !ids.includes(DEFAULT_MODEL) && typeof current === "string" && current ? current : DEFAULT_MODEL;
 }
 
-function servedModelFrom(res) {
-  const opts = optionsFrom(res);
-  if (opts === undefined) return undefined;
-  const m = opts.find((o) => o?.id === "model");
-  return typeof m?.currentValue === "string" ? m.currentValue : undefined;
+// The id the agent lists for a mode: Grok Build names agent mode `default`.
+function modeIdFor(client, mode) {
+  const ids = (client?.sessionModes?.availableModes ?? []).map((m) => m?.id);
+  return mode === "agent" && !ids.includes("agent") && ids.includes("default") ? "default" : mode;
 }
 
-// Sent only when the exact value appears under a thought-level option the selected model
-// advertised. Local validation keeps a bad token out of ACP and, more importantly, out of a
-// billed prompt. Missing capability data is not mislabeled as a caller mistake.
-async function applyEffort(client, sessionId, model, value, modelOptions) {
+const USAGE_FIELDS = ["inputTokens", "outputTokens", "totalTokens", "cachedReadTokens", "cacheCreationTokens", "reasoningTokens"];
+
+// The turn's token counts from the prompt reply's _meta.usage; undefined when none is a number.
+function usageFrom(res) {
+  const usage = res?._meta?.usage;
+  const counts = USAGE_FIELDS.filter((k) => Number.isFinite(usage?.[k])).map((k) => [k, usage[k]]);
+  return counts.length ? Object.fromEntries(counts) : undefined;
+}
+
+// For a model that lists an effort option: only an exact value it advertised passes, so a bad
+// token never reaches a billed prompt. Missing capability data is not reported as a caller mistake.
+function checkEffort(model, value, modelOptions) {
   const resolved = resolveEffort(modelOptions, value);
   if (resolved.status === "unavailable") {
     throw makeError(
       "effort-options-unavailable",
       `Cannot validate effort ${JSON.stringify(value)} for ${JSON.stringify(model)}:`
         + " the selected model did not report a usable effort option list."
-    );
-  }
-  if (resolved.status === "unrecognized") {
-    throw makeError(
-      "invalid-effort",
-      `Model ${JSON.stringify(model)} advertised no option the bridge recognizes as effort.`
-        + ` Advertised: ${JSON.stringify(resolved.advertised)}.`
-        + ` If none of these is an effort setting, omit effort; do not send ${JSON.stringify("none")}.`
-        + " If one is, the bridge failed to recognize it — report that rather than retrying."
     );
   }
   if (resolved.status === "invalid") {
@@ -247,122 +266,144 @@ async function applyEffort(client, sessionId, model, value, modelOptions) {
         + ` Accepted: ${JSON.stringify(resolved.accepted)}.`
     );
   }
+  return resolved;
+}
 
+async function applyEffort(client, sessionId, model, resolved) {
   const r = await applyConfig(client, sessionId, resolved.id, resolved.value);
   if (r.unsupported) {
     throw makeError(
       "effort-options-unavailable",
-      `Cannot apply effort ${JSON.stringify(value)} for ${JSON.stringify(model)}:`
+      `Cannot apply effort ${JSON.stringify(resolved.value)} for ${JSON.stringify(model)}:`
         + ` the selected model advertised option ${JSON.stringify(resolved.id)} but rejected it.`
     );
   }
   return r.res;
 }
 
+// Selects a model id through the model option, whose reply lists the model's options where
+// set_model's does not (measured). An agent without that option, or without the method (-32601),
+// gets set_model, and no list.
+async function setModelId(client, sessionId, id) {
+  try {
+    const r = await applyConfig(client, sessionId, "model", id);
+    if (!r.unsupported) return optionsFrom(r.res);
+  } catch (err) {
+    if (err?.code !== -32601) throw err;
+  }
+  await client.setModel(sessionId, id);
+  return undefined;
+}
+
+// Grok Build takes a model's settings in its id, model[setting=value,...]. A refusal names one
+// setting (measured: "model 'composer-2.5' has no setting 'reasoning_effort'"); one that quotes
+// the whole id is taken as an agent with no settings in a model id, and the plain model runs.
+// Other wording is settled by the bare id: accepted, the settings were refused; refused, the model.
+async function selectModel(client, sessionId, model, settings, selected) {
+  const refused = [];
+  let rest = settings;
+  while (rest.length) {
+    const id = `${model}[${rest.map((s) => `${s.name}=${s.value}`).join(",")}]`;
+    try {
+      return { applied: rest, refused, sent: true, options: await setModelId(client, sessionId, id) };
+    } catch (err) {
+      if (err?.code !== -32602) throw err;
+      const detail = String(err.message).replace(/^Invalid params:\s*/, "");
+      const name = /setting '([^']+)'/.exec(detail)?.[1];
+      const unread = name === undefined && !detail.includes(id);
+      let options;
+      if (unread) {
+        try {
+          options = await setModelId(client, sessionId, model);
+        } catch (bare) {
+          throw bare?.code === -32602 ? err : bare;
+        }
+      }
+      const dropped = name !== undefined ? rest.filter((s) => s.name === name) : rest;
+      if (!dropped.length) throw err;
+      const effort = dropped.find((s) => s.name === EFFORT_SETTING);
+      if (effort && name === undefined) {
+        const why = unread ? `the agent refused ${id} and accepted ${model} alone` : "the model lists no effort option and the agent refused it in the model id";
+        throw makeError("effort-options-unavailable", `Cannot apply effort ${JSON.stringify(effort.value)} for ${JSON.stringify(model)}: ${why}: ${detail}`);
+      }
+      if (effort) {
+        throw makeError("invalid-effort", `Effort ${JSON.stringify(effort.value)} is not on offer for ${JSON.stringify(model)}: ${detail}. Omit effort or pass a value the account offers.`);
+      }
+      // Only a setting the caller asked for is worth a warning.
+      refused.push(...dropped.filter((s) => s.asked).map((s) => `${s.arg} ${s.value} was not applied: ${detail}`));
+      rest = rest.filter((s) => !dropped.includes(s));
+      if (unread) return { applied: [], refused, sent: true, options };
+    }
+  }
+  if (selected) return { applied: [], refused, sent: false };
+  return { applied: [], refused, sent: true, options: await setModelId(client, sessionId, model) };
+}
+
 /**
  * @param {{
  *   spec?: string, mode?: string, resumeSessionId?: string, workspace?: string,
- *   model?: string, fast?: boolean, effort?: string, context?: string,
+ *   model?: string, effort?: string, fast?: boolean, context?: string,
  *   contextFiles?: string[], clientFactory?: (opts: any) => any,
- *   idleMs?: number, handshakeMs?: number, hardCapMs?: number, timeoutMs?: number,
+ *   handshakeMs?: number, hardCapMs?: number, timeoutMs?: number,
  *   onClientReady?: (client: any) => void,
  *   onSessionReady?: (sessionId: string, client: any) => void,
+ *   onPromptSent?: (sessionId: string, resumeNote?: string) => void,
+ *   onTurnEnd?: () => void,
  *   onProgress?: (message: string) => void,
  *   progressThrottleMs?: number, heartbeatMs?: number, signal?: AbortSignal,
  * }} [opts]
  */
 export async function runDelegate({
   spec, mode = "agent", resumeSessionId, workspace,
-  model = DEFAULT_MODEL, fast = false, effort, context, contextFiles, clientFactory,
-  idleMs, handshakeMs, hardCapMs, timeoutMs,
-  onClientReady, onSessionReady, onProgress, progressThrottleMs = 2000,
+  model, effort, fast = false, context, contextFiles, clientFactory,
+  handshakeMs, hardCapMs, timeoutMs,
+  onClientReady, onSessionReady, onPromptSent, onTurnEnd, onProgress, progressThrottleMs = 2000,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   signal,
 } = {}) {
-  // Nothing between here and the abort listener below may await: addEventListener does not
-  // replay an abort that already fired, so an abort landing in that window would be lost. A
-  // spec read used to await here, and did lose one. Throwing, not supervisor.abort(): tripping
-  // before supervise() installs its reject settles the supervisor with nothing listening.
+  // No await before the abort listener below: addEventListener does not replay an abort that
+  // already fired. Throw, not supervisor.abort(): tripping before supervise() installs its reject
+  // settles the supervisor with nothing listening.
   if (signal?.aborted) {
-    throw makeError("aborted", "delegation aborted by MCP host");
+    throw makeError("aborted", "delegation aborted by MCP host.");
   }
   // Before the spawn: validating later costs a process, a handshake and a billed turn.
   assertWorkspace(workspace);
   const workspaceDir = resolveWorkspacePath(workspace);
   assertSpec(spec);
   const promptText = spec;
-  const capMs = hardCapMs ?? timeoutMs ?? envMs("CURSOR_DELEGATE_HARD_CAP_MS", 3600000);
-  const shakeMs = handshakeMs ?? envMs("CURSOR_DELEGATE_HANDSHAKE_MS", DEFAULT_HANDSHAKE_MS);
-  const turnIdleMs = idleMs ?? envMs("CURSOR_DELEGATE_IDLE_MS", 0);
+  const capMs = hardCapMs ?? timeoutMs ?? delegateEnvMs("HARD_CAP_MS", DEFAULT_HARD_CAP_MS);
+  const shakeMs = handshakeMs ?? delegateEnvMs("HANDSHAKE_MS", DEFAULT_HANDSHAKE_MS);
   const state = makeTurnState({ onProgress, progressThrottleMs });
 
-  // ACP requires string plan content and bounds priority/status. A frame that violates that must
-  // not fail the MCP call after the work is done — drop the bad data, report it as a diagnostic.
-  const sanitizePlan = (warnings) => {
-    const entries = [];
-    state.planEntries.forEach((raw, i) => {
-      if (typeof raw?.content !== "string") {
-        warnings.push(`plan entry ${i} dropped: ACP requires string content, got ${raw === null ? "null" : typeof raw?.content}`);
-        return;
-      }
-      const entry = { ...raw };
-      if (entry.priority !== undefined && !PLAN_PRIORITIES.includes(entry.priority)) {
-        warnings.push(`plan entry ${i}: non-ACP priority ${JSON.stringify(entry.priority)} removed`);
-        delete entry.priority;
-      }
-      if (entry.status !== undefined && !PLAN_STATUSES.includes(entry.status)) {
-        warnings.push(`plan entry ${i}: non-ACP status ${JSON.stringify(entry.status)} removed`);
-        delete entry.status;
-      }
-      entries.push(entry);
-    });
-    const plan = { entries };
-    if (state.planOverview !== undefined) {
-      if (typeof state.planOverview === "string") plan.overview = state.planOverview;
-      else warnings.push("plan overview dropped: expected string");
-    }
-    if (state.planDetail !== undefined) {
-      if (typeof state.planDetail === "string") plan.detail = state.planDetail;
-      else warnings.push("plan detail dropped: expected string");
-    }
-    return plan;
-  };
-
-  const sanitizeTodos = (warnings) => {
-    const entries = [];
-    let i = -1;
-    for (const raw of state.todos.values()) {
-      i++;
-      if (typeof raw?.content !== "string") {
-        warnings.push(`todo ${i} dropped: expected string content, got ${raw === null ? "null" : typeof raw?.content}`);
-        continue;
-      }
-      const status = TODO_STATUSES.includes(raw.status) ? raw.status : undefined;
-      if (raw.status !== undefined && status === undefined) {
-        warnings.push(`todo ${i}: unknown status ${JSON.stringify(raw.status)} removed`);
-      }
-      entries.push({ id: String(raw.id), content: raw.content, ...(status ? { status } : {}) });
-    }
-    const count = (s) => entries.filter((e) => e.status === s).length;
+  // ACP bounds priority and status. An entry without text is dropped and a value outside the
+  // bounds removed, so the result keeps its shape.
+  const sanitizeTodos = () => {
+    const todos = state.planEntries.filter((raw) => typeof raw?.content === "string").map((raw) => ({
+      content: raw.content,
+      ...(PLAN_PRIORITIES.includes(raw.priority) ? { priority: raw.priority } : {}),
+      ...(PLAN_STATUSES.includes(raw.status) ? { status: raw.status } : {}),
+    }));
+    const count = (status) => todos.filter((t) => t.status === status).length;
     return {
-      todos: entries,
-      todoProgress: {
-        total: entries.length,
-        completed: count("completed"),
-        inProgress: count("in_progress"),
-        pending: count("pending"),
-        cancelled: count("cancelled"),
-      },
+      todos,
+      todoProgress: { total: todos.length, completed: count("completed"), inProgress: count("in_progress"), pending: count("pending") },
     };
   };
 
   const make = clientFactory || ((opts) => new AcpClient(opts));
-  const client = make({ mode, onCreatePlan: state.recordCreatePlan, onTodos: state.recordTodos, workspace: workspaceDir });
+  const client = make({
+    workspace: workspaceDir,
+    onPlanHandoff: state.recordPlanHandoff,
+    onQuestions: state.recordQuestions,
+    // Grok Build subagents are off; cursor-agent has no equivalent knob on this path.
+    ...(isCursorEngine() ? {} : { agentEnv: { GROK_SUBAGENTS: "0" } }),
+  });
   // Handed over before the spawn, because from client.start() there is an agent process and the
   // caller needs something that can stop it. onSessionReady is roughly 3.4s later — a host going
   // away inside that window used to exit with the agent already running and nothing holding it.
   onClientReady?.(client);
-  const supervisor = new SessionSupervisor(client, { idleMs: turnIdleMs, handshakeMs: shakeMs, hardCapMs: capMs });
+  const supervisor = new SessionSupervisor(client, { handshakeMs: shakeMs, hardCapMs: capMs });
   const onAbort = () => supervisor.abort();
   signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -371,7 +412,8 @@ export async function runDelegate({
   let promptInFlight = false;
   let heartbeat = null;
   const startHeartbeat = () => {
-    if (!(heartbeatMs > 0)) return;
+    // Setup orphaned by a trip must not arm a timer the teardown has already cleared.
+    if (!(heartbeatMs > 0) || supervisor.settled) return;
     const startedAt = Date.now();
     heartbeat = setInterval(() => {
       const parts = [
@@ -386,33 +428,59 @@ export async function runDelegate({
     heartbeat.unref?.();
   };
 
-  // Malformed frames noticed as they arrive, where protocolWarnings does not exist yet. Merged
-  // into it with the rest below.
+  // Malformed frames seen mid-turn; merged into protocolWarnings at the end.
   const frameWarnings = [];
 
-  // session/load replays the previous turn as ordinary update frames, tool_call and diff blocks
-  // included. state.reset() clears what they touch but cannot unsend a progress notification, so
-  // the guard below is what stops a resume reporting last turn's edits as if they were happening.
+  // One line of at most 200 characters for progress and a stall error's "last tool call": a
+  // command's title is the command verbatim, a whole script included.
+  const labelTool = (started) => {
+    const { title, path } = state.lastTool;
+    const label = (String(title) + (path && !String(title).includes(path) ? " — " + path : "")).replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!started && label === state.lastToolLabel) return;
+    state.lastToolLabel = label;
+    try { onProgress?.(("running: " + label).slice(0, 200)); } catch {}
+  };
+
+  // session/load replays the previous turn as ordinary updates. state.reset() clears what they
+  // set; only this guard keeps them out of progress.
+  client.on("background-task", (update) => { if (promptInFlight) state.recordBackgroundTask(update); });
+  const recordEdits = (up) => {
+    // Array.isArray, not `|| []`: iterating a non-array throws in the readline callback, an
+    // uncaught exception that takes down the whole server.
+    for (const c of Array.isArray(up.content) ? up.content : []) {
+      if (!c || typeof c !== "object" || Array.isArray(c) || typeof c.type !== "string"
+        || (c.type === "diff" && (typeof c.path !== "string" || !c.path))) {
+        const warning = "malformed tool content dropped: expected content blocks with string diff paths";
+        if (!frameWarnings.includes(warning)) frameWarnings.push(warning);
+        continue;
+      }
+      if (c.type === "diff") {
+        state.recordEdit(up.toolCallId, c.path);
+        try { onProgress?.("editing " + c.path); } catch {}
+      }
+    }
+    // Grok Build sends a refused write's diff, then its failed status in a later update (measured).
+    if (up.status === "failed") state.edits.delete(up.toolCallId);
+  };
   client.on("update", (u) => {
     if (!promptInFlight) return;
     const up = u?.update || {};
+    // A subagent's session reports on this connection under its own id (measured).
+    if (typeof u?.sessionId === "string" && u.sessionId !== sessionId) return;
     if (up.sessionUpdate === "plan") {
-      // ACP defines entries as an array. A non-array is truthy, so it was stored as-is and
-      // reached the sanitizer's forEach — throwing after the turn's work was done, which is the
-      // one thing the sanitizer exists to prevent. Drop it here and say so instead.
+      // A non-array would reach the sanitizer's forEach and throw after the work is done.
       if (up.entries !== undefined && !Array.isArray(up.entries)) {
         frameWarnings.push(
           `plan entries dropped: ACP requires an array, got ${up.entries === null ? "null" : typeof up.entries}`
         );
-        state.planEntries = [];
-      } else {
-        state.planEntries = up.entries || [];
+        state.recordPlan([]);
+      } else if (mode === "agent") {
+        // In plan and ask the entries are the steps of a plan, not work in progress.
+        state.recordPlan(up.entries || []);
       }
     }
-    // The agent titles the turn a beat after the prompt lands ("File Creator") — useful live,
-    // when several delegations run, and in timeout forensics. Kept out of the result: there it
-    // arrives too late to tell anything apart, and was measured contradicting the answer
-    // ("No Image Detected" on a turn describing an image).
+    // The agent's turn title ("File Creator"): a live label and timeout forensics. Kept out of the
+    // result, where it has contradicted the answer ("No Image Detected" on an image turn).
     if (up.sessionUpdate === "session_info_update" && typeof up.title === "string" && up.title) {
       if (up.title !== state.sessionTitle) { try { onProgress?.(`turn titled: ${up.title}`.slice(0, 200)); } catch {} }
       state.sessionTitle = up.title;
@@ -422,13 +490,8 @@ export async function runDelegate({
     }
     if (up.sessionUpdate === "tool_call") {
       state.startTool(up.toolCallId, up.status);
-      const label = up.title || up.kind || "tool";
-      const path = up.locations?.[0]?.path;
-      // Collapsed onto one line the way both readers of this take it: a progress notification
-      // and the "last tool call" line in a stall error. A terminal tool's title is the command
-      // the agent sent, which it sends verbatim — a multi-line script arrives with its newlines.
-      state.lastToolLabel = (String(label) + (path ? " — " + path : "")).replace(/\s+/g, " ").trim();
-      try { onProgress?.(("running: " + state.lastToolLabel).slice(0, 200)); } catch {}
+      state.lastTool = { id: up.toolCallId, title: up.title || up.kind || "tool", path: up.locations?.[0]?.path };
+      labelTool(true);
     }
     if (up.sessionUpdate === "agent_message_chunk" && up.content?.text) {
       const text = up.content.text;
@@ -437,126 +500,125 @@ export async function runDelegate({
     }
     if (up.sessionUpdate === "tool_call_update") {
       state.updateToolStatus(up.toolCallId, up.status);
-      // Array.isArray, not `|| []`: a non-array content is truthy and iterating it throws
-      // "object is not iterable" here, in the readline callback, where nothing awaits it. That
-      // is an uncaught exception — the whole server, not this one turn — and it also stops the
-      // reply on the next line from being read, so the turn hangs to its cap.
-      for (const c of Array.isArray(up.content) ? up.content : []) {
-        if (!c || typeof c !== "object" || Array.isArray(c) || typeof c.type !== "string"
-          || (c.type === "diff" && (typeof c.path !== "string" || !c.path))) {
-          const warning = "malformed tool content dropped: expected content blocks with string diff paths";
-          if (!frameWarnings.includes(warning)) frameWarnings.push(warning);
-          continue;
-        }
-        if (c.type === "diff") {
-          state.touched.add(c.path);
-          try { onProgress?.("editing " + c.path); } catch {}
-        }
+      // tool_call names only the kind ("Terminal", "Edit File"); the command or path comes on a
+      // later update for the same id. Only the newest call is relabelled.
+      const tool = state.lastTool;
+      if (tool && up.toolCallId != null && up.toolCallId === tool.id) {
+        const path = up.locations?.[0]?.path;
+        if (typeof up.title === "string" && up.title.trim()) tool.title = up.title;
+        if (typeof path === "string" && path) tool.path = path;
+        labelTool(false);
       }
+      recordEdits(up);
     }
   });
 
   let sessionId;
-  let resumeError;
-  const unsupportedOptions = [];
-  let servedModel;
+  let resumeMissed;
+  // Otherwise a resume hint reads as continuing work this session never had.
+  const resumeNote = () => (resumeMissed
+    ? `the agent has no session ${resumeSessionId}, so a fresh session was opened without that earlier work.`
+    : undefined);
   let effectiveEffort;
+  let chosenModel = model ?? DEFAULT_MODEL;
+  const settingWarnings = [];
   const contextWarnings = [];
+  // Set before the teardown in finally, which notes an unconfirmed stop on whichever is going out.
+  /** @type {any} */
+  let out;
+  /** @type {{ cause: any, reason?: string, notes: string[] } | undefined} */
+  let failure;
   try {
     const res = await supervisor.supervise(async () => {
       await client.start();
       await client.initialize();
       const sess = await openSession(client, resumeSessionId, workspaceDir);
       sessionId = sess.sessionId;
-      resumeError = sess.resumeError;
+      resumeMissed = sess.resumeMissed === true;
       supervisor.setSessionId(sessionId);
       onSessionReady?.(sessionId, client);
-      assertKnownModel(client, model);
-      // session/new and session/load both report the model the session opened on, and an id that
-      // already matches is served without an explicit set — measured, so this round-trip has
-      // nothing to change. Cursor carries the selection across sessions, so the common shape
-      // (same model twice running) hits this.
-      const openedOnModel = client.sessionModels?.currentModelId === model;
-      if (!openedOnModel) await client.setModel(sessionId, model);
-      // The selected model's options as the agent last reported them, read for effectiveEffort.
-      // After a switch the opening snapshot describes the model we left, so it is dropped. A set
-      // that succeeds replaces the snapshot with its reply, which may carry none, and then nothing
-      // is known; a refused set changed nothing, so the snapshot stands.
-      let observedOptions = openedOnModel ? client.configOptions : undefined;
-      // fast is an instruction, not a probe. Cursor persists the tier, and persists it per model —
-      // both measured: one fast:true turn leaves the next fresh session reporting fast=true, and a
-      // set_model to another model reports that model's own tier. So the opening snapshot only
-      // describes the tier in force when the session also opened on this model; after a switch it
-      // describes the model we left. Skip only when both hold, which is the steady-state path this
-      // is for, and send whenever the reply itself is read: effort needs its option list, and a
-      // routable id needs the served model. An absent value reads as a mismatch and sends. effort
-      // and context go only when the caller named one; the last reply seen wins.
-      const openedFast = configOptionValue(client.configOptions, "fast");
-      let modelOptions;
-      if (!openedOnModel || openedFast !== String(fast) || effort !== undefined || model === ROUTED_MODEL) {
-        const fastResult = await applyConfig(client, sessionId, "fast", fast);
-        if (fastResult.unsupported && fast) unsupportedOptions.push({ arg: "fast" });
-        else servedModel = servedModelFrom(fastResult.res) ?? servedModel;
-        if (!fastResult.unsupported) observedOptions = optionsFrom(fastResult.res);
-        modelOptions = optionsFrom(fastResult.res);
+      chosenModel = chooseModel(client, model, !!resumeSessionId && !resumeMissed);
+      const ranOn = client.sessionModels?.currentModelId;
+      if (model === undefined && resumeSessionId && !resumeMissed && typeof ranOn === "string" && ranOn && ranOn !== chosenModel) {
+        settingWarnings.push(`session ${resumeSessionId} ran on ${ranOn}, which this account does not offer, so ${chosenModel} ran.`);
       }
-      // A model that refuses fast leaves no list. Re-asserting the model just set is inert, and
-      // its reply carries the full list — measured on claude-haiku-4-5, which refuses fast.
-      if (modelOptions === undefined && effort !== undefined) {
-        const reasserted = await applyConfig(client, sessionId, "model", model);
-        modelOptions = optionsFrom(reasserted.res);
-        if (!reasserted.unsupported) observedOptions = modelOptions;
-        servedModel = servedModelFrom(reasserted.res) ?? servedModel;
-      }
+      // A session serves the model it reports opening on, so a matching id is already selected.
+      let selected = client.sessionModels?.currentModelId === chosenModel;
+      // The selected model's options as last reported, for effectiveEffort.
+      let observedOptions = selected ? client.configOptions : undefined;
+      // Effort goes through the option a model lists for it (Grok Build's guide); where it lists
+      // none, effort is a setting in the model id like fast and context.
+      const settings = [];
+      let listedEffort;
       if (effort !== undefined) {
-        const r = await applyEffort(client, sessionId, model, effort, modelOptions);
-        observedOptions = optionsFrom(r);
-        servedModel = servedModelFrom(r) ?? servedModel;
+        // Which of the two depends on the model's own list, known once it is selected.
+        if (!selected) {
+          observedOptions = await setModelId(client, sessionId, chosenModel);
+          selected = true;
+        }
+        if (Array.isArray(observedOptions) && observedOptions.some(isThoughtLevel)) listedEffort = checkEffort(chosenModel, effort, observedOptions);
+        else if (SETTING_VALUE.test(effort)) settings.push({ name: EFFORT_SETTING, value: effort, arg: "effort", asked: true });
+        else throw makeError("invalid-effort", `Invalid effort ${JSON.stringify(effort)} for ${JSON.stringify(chosenModel)}: not a level name.`);
       }
+      // Always sent: the guide has a model's bare name keep the session's tier, and fast=false pick the standard one.
+      settings.push({ name: "fast", value: String(fast), arg: "fast", asked: fast === true });
       if (context !== undefined) {
-        const r = await applyConfig(client, sessionId, "context", context);
-        if (r.unsupported) unsupportedOptions.push({ arg: "context" });
-        else {
-          observedOptions = optionsFrom(r.res);
-          servedModel = servedModelFrom(r.res) ?? servedModel;
+        if (SETTING_VALUE.test(context)) settings.push({ name: "context", value: context, arg: "context", asked: true });
+        else settingWarnings.push(`context ${context} was not applied: not a size label or a token count`);
+      }
+      const { applied, refused, sent, options } = await selectModel(client, sessionId, chosenModel, settings, selected);
+      settingWarnings.push(...refused);
+      if (sent) observedOptions = options;
+      // After the model id, which could otherwise undo it.
+      if (listedEffort) {
+        observedOptions = optionsFrom(await applyEffort(client, sessionId, chosenModel, listedEffort));
+        // The guide has a model without effort support drop the level; the reply then lists another.
+        const inForce = effortSettings(observedOptions)?.[listedEffort.id];
+        if (inForce !== undefined && inForce !== listedEffort.value) {
+          settingWarnings.push(`effort ${listedEffort.value} was not applied: the model reports ${inForce}`);
         }
       }
-      await client.setMode(sessionId, mode);
-      // What the agent reported in force as the prompt goes out — never the requested value
-      // standing in for a reply that did not confirm it.
-      effectiveEffort = effortSettings(observedOptions);
+      await client.setMode(sessionId, modeIdFor(client, mode));
+      // What the agent reported or accepted, never a requested value standing in for an unconfirmed one.
+      effectiveEffort = applied.some((s) => s.name === EFFORT_SETTING)
+        ? { [EFFORT_SETTING]: effort }
+        : effortSettings(observedOptions);
       // Everything a session/load replay may have written belongs to the previous turn.
       state.reset();
       supervisor.promptStarted();
       startHeartbeat();
-      promptInFlight = true;
       try {
         const blocks = await buildContextBlocks(contextFiles, workspace, client, contextWarnings);
-        return await client.prompt(sessionId, [{ type: "text", text: promptText }, ...blocks]);
+        // Raised with the prompt, so a frame sent while attachments were read is not folded in.
+        promptInFlight = true;
+        const turn = client.prompt(sessionId, [{ type: "text", text: promptText }, ...blocks]);
+        // Every argument has been accepted by now, so a caller may stop waiting on the result.
+        try { onPromptSent?.(sessionId, resumeNote()); } catch {}
+        return await turn;
       } finally {
-        // The result is assembled across awaits below, so without this a frame trailing the
-        // settled turn is still folded into it.
+        // The result is assembled across later awaits; a frame trailing the turn must not join it.
         promptInFlight = false;
       }
     });
     state.thoughts.end();
     state.messages.end();
-    let result = state.text();
+    // A turn that ended on the agent's question hands back what it said before asking, if anything.
+    const asked = state.questions.length > 0;
+    // A handed-over plan leads; what the agent said after handing it over follows.
+    let result = [state.planHandoff, asked ? state.questionLeadIn : state.text()].filter(Boolean).join("\n\n");
     const finalMessageAvailable = result.length > 0;
     let resultSource = finalMessageAvailable
       ? (state.sawToolCall ? "post-tool" : "tool-free-stream")
       : "none";
     const protocolWarnings = [];
-    // The mode alone decides this — no bridge-side comparison of prose against entries.
-    const dropPlan = mode === "plan" || mode === "ask";
-    if (!finalMessageAvailable && state.discardedResult) {
+    if (!finalMessageAvailable && !asked && state.discardedResult) {
       result = state.discardedResult;
       resultSource = "pre-tool-fallback";
       protocolWarnings.push(
         "the agent ran a tool after its last message and never spoke again, so no final message closed the turn."
         + " result carries the last message before that tool call — it may be a preamble rather than the answer."
       );
-    } else if (!finalMessageAvailable) {
+    } else if (!finalMessageAvailable && !asked) {
       protocolWarnings.push("the agent ended the turn without emitting any message; result is empty.");
     }
     let stopReason;
@@ -564,114 +626,121 @@ export async function runDelegate({
       if (typeof res.stopReason !== "string") {
         protocolWarnings.push("stopReason dropped: ACP requires a string stop reason");
       } else if (res.stopReason !== "end_turn") {
-        // end_turn carries no signal (it was end_turn on every stress-test call). Surface a stop
-        // reason only when something happened: a refusal, a cancel, an output cap.
+        // end_turn is the normal case; only a refusal, a cancel or an output cap is surfaced.
         stopReason = res.stopReason;
       }
     }
-    const out = {
+    out = {
       result,
       sessionId,
     };
-    // Absence means "nothing reported", not "nothing changed" — a claim this field cannot make,
-    // since shell-driven edits leave no diff event.
-    const filesReported = normalizeAgentReportedFiles([...state.touched], workspace);
+    // Absent means nothing reported, not nothing changed: shell edits leave no diff event.
+    const filesReported = normalizeAgentReportedFiles(state.touchedPaths(), workspace);
     if (filesReported.length) out.filesReportedByEditTools = filesReported;
-    // resultSource is a caveat, not a fact: on the happy path (post-tool / tool-free-stream)
-    // result is just the answer. Emit it only when it warns. resumed likewise appears only when a
-    // resume took — a fresh session or a failed one (which carries its own warning) leaves it off.
-    if (resultSource !== "post-tool" && resultSource !== "tool-free-stream") out.resultSource = resultSource;
+    // resultSource appears only when it warns; resumed only when a resume took (a failed one has
+    // its own warning).
+    if (resultSource !== "post-tool" && resultSource !== "tool-free-stream" && !asked) out.resultSource = resultSource;
     if (!!resumeSessionId && sessionId === resumeSessionId) out.resumed = true;
-    // Only when the agent served a different model than asked — e.g. "default" routing to a
-    // concrete id, or a cross-model resume. Silence means the request was honored.
-    if (servedModel !== undefined && servedModel !== model) out.effectiveModel = servedModel;
-    // Unlike effectiveModel, present whenever known: an omitted effort runs at whatever Cursor
-    // saved for the model, and this is the only place the caller can see what that was.
+    // Only when another model ran than the one asked for, or than the default when none was: the
+    // prompt reply names it, else the one selected.
+    const reported = res?._meta?.modelId;
+    const servedModel = typeof reported === "string" && reported ? reported : chosenModel;
+    if (servedModel !== (model ?? DEFAULT_MODEL)) out.effectiveModel = servedModel;
+    // Unlike effectiveModel, present whenever known: an omitted effort runs at whatever the agent
+    // has saved for the model, and this is the only place the caller can see what that was.
     if (effectiveEffort !== undefined) out.effectiveEffort = effectiveEffort;
     if (stopReason !== undefined) out.stopReason = stopReason;
-    // sessionTitle stays out of the result: it is a live label (progress) and a forensic one
-    // (timeout errors), not a fact about the finished turn.
-    if (resumeError) protocolWarnings.push(`resuming ${resumeSessionId} failed, started a fresh session: ${resumeError}`);
-    for (const u of unsupportedOptions) protocolWarnings.push(unsupportedWarning(model, u));
+    const usage = usageFrom(res);
+    if (usage) out.usage = usage;
+    if (state.questions.length) out.questions = [...state.questions];
+    if (resumeMissed) protocolWarnings.push(resumeNote());
+    // Stopping the agent at the end of the turn stops the background work it started (measured).
+    const running = [...state.backgroundTasks.values()];
+    if (running.length) {
+      protocolWarnings.push(`${running.length} background task${running.length === 1 ? " was" : "s were"} still running when the turn ended and stopped with the agent: ${running.join("; ")}`);
+    }
+    protocolWarnings.push(...settingWarnings);
     protocolWarnings.push(...contextWarnings);
     protocolWarnings.push(...frameWarnings);
-    if (state.planEntries.length > 0 || state.planOverview !== undefined || state.planDetail !== undefined) {
-      // Sanitize even when the plan is discarded: the warnings it raises report malformed ACP
-      // frames, which the caller needs whatever mode it asked for.
-      const plan = sanitizePlan(protocolWarnings);
-      // In plan/ask, result IS the plan — the agent's own message, already prose and already
-      // what gets shown to the user for approval. Returning entries alongside it puts the same
-      // steps in the orchestrator's context twice, and nothing consumes them: the resume that
-      // implements reads the agent's own session, not this field. In agent mode result is the
-      // implementation report, a separate artifact from the plan, so the whole object stays.
-      if (!dropPlan) out.plan = plan;
-    }
-    // Most turns emit no todos, so an empty list would read as "nothing done" rather than "not
-    // tracked". The full list is carried only when it says what todoProgress cannot — which items
-    // remain; on a fully-completed turn it just restates the counts.
-    if (state.sawTodoFrame) {
-      const { todos: todoList, todoProgress } = sanitizeTodos(protocolWarnings);
+    // Only when the agent tracked todos: an empty list would read as "nothing done". The list
+    // itself only while items remain; once all are done it restates the counts. Agent mode only:
+    // a host resumes on unfinished todos, and plan and ask leave every step of a plan unfinished.
+    const { todos, todoProgress } = sanitizeTodos();
+    if (mode === "agent" && todoProgress.total > 0) {
       out.todoProgress = todoProgress;
-      if (todoProgress.completed < todoProgress.total) out.todos = todoList;
+      if (todoProgress.completed < todoProgress.total) out.todos = todos;
     }
     if (protocolWarnings.length) out.protocolWarnings = protocolWarnings;
     return out;
   } catch (err) {
-    // A JSON-RPC code means the agent rejected something rather than the bridge breaking — the
-    // distinction a caller needs to tell "fix your arguments" from "retry".
-    if (!err?.reason && typeof err?.code === "number") err.reason = "agent-error";
+    // A cancel before the prompt is the outcome the caller asked for: there was no turn to fail.
+    if (err?.reason === "cancelled-in-setup" && sessionId) {
+      out = { result: "", sessionId, resultSource: "none", stopReason: "cancelled" };
+      if (resumeSessionId && sessionId === resumeSessionId) out.resumed = true;
+      if (resumeMissed) out.protocolWarnings = [resumeNote()];
+      return out;
+    }
+    // A JSON-RPC code means the agent answered with an error, not that the bridge broke: a rejected
+    // argument (-32602) or a failure of its own (-32603).
+    const fromAgent = !err?.reason && typeof err?.code === "number";
+    const reason = err?.reason || (fromAgent ? "agent-error" : undefined);
+    failure = { cause: err, reason, notes: [] };
+    const { notes } = failure;
+    if (fromAgent) notes.push(rpcNote(err));
     // A bare duration cannot distinguish a wedged agent from a slow command, so name what was
     // outstanding — it also lets a retry resume the work already done.
-    const isTimeout = err?.reason === "hard-cap" || err?.reason === "idle-timeout";
+    const isTimeout = reason === "hard-cap";
     // A handshake timeout gets the forensics but not the long-command advice: no prompt was sent,
     // so no shell command explains the silence.
-    const isStall = isTimeout || err?.reason === "handshake-timeout";
-    if (isStall || err?.reason === "aborted" || err?.reason === "agent-exit") {
+    const isStall = isTimeout || reason === "handshake-timeout";
+    // Not on an abort: a cancelled request gets no response, and a cancelled task keeps its own
+    // status message.
+    if (isStall || reason === "agent-exit") {
       const age = fmtDuration(supervisor.msSinceActivity());
-      err.message += `\n\nLast ACP frame ${age} ago${state.lastToolLabel ? `; last tool call: ${state.lastToolLabel}` : ""}.`;
-      if (state.sessionTitle) err.message += ` The agent titled this turn ${JSON.stringify(state.sessionTitle)}.`;
-      if (state.sawTodoFrame) {
-        const { todoProgress } = sanitizeTodos([]);
+      notes.push(`\n\nLast ACP frame ${age} ago${state.lastToolLabel ? `; last tool call: ${state.lastToolLabel}` : ""}.`);
+      if (state.sessionTitle) notes.push(` The agent titled this turn ${JSON.stringify(state.sessionTitle)}.`);
+      const { todoProgress } = sanitizeTodos();
+      if (mode === "agent" && todoProgress.total > 0) {
         const current = state.todoLabel();
-        err.message += ` ${todoProgress.completed} of ${todoProgress.total} todos completed`
-          + `${current ? `; ${current}` : ""}.`;
+        notes.push(` ${todoProgress.completed} of ${todoProgress.total} todos completed${current ? `; ${current}` : ""}.`);
       }
-      const files = normalizeAgentReportedFiles([...state.touched], workspace);
-      if (files.length) err.message += ` Files reported edited: ${files.join(", ")}.`;
+      const files = normalizeAgentReportedFiles(state.touchedPaths(), workspace);
+      if (files.length) notes.push(` Files reported edited: ${files.join(", ")}.`);
     }
-    // Every failure after session/new leaves a live session, not just the stalls: the id is set
-    // before set_model/set_config_option/set_mode, so unknown-model and a rejected config value
-    // land here too and are abandoned without it.
-    if (resumeError) {
-      // Without this the resume hint reads as "carry on from where you were", when the requested
-      // session was never loaded.
-      err.message += ` Note: resuming ${resumeSessionId} had already failed (${resumeError}),`
-        + ` so this ran as a fresh session and none of that earlier work was in context.`;
-    }
-    if (sessionId) err.message += ` Resume with resumeSessionId ${sessionId}.`;
+    if (resumeMissed) notes.push(` Note: ${resumeNote()}`);
+    // Any failure after session/new leaves a resumable session, unknown-model and a rejected
+    // config value included, not just the stalls.
+    if (sessionId) notes.push(` Resume with resumeSessionId ${sessionId}.`);
     if (isTimeout) {
-      // Name the knob that actually fired: raising the hard cap does nothing for an
-      // idle-timeout, whose ceiling is CURSOR_DELEGATE_IDLE_MS.
-      const knob = err.reason === "idle-timeout" ? "CURSOR_DELEGATE_IDLE_MS" : "CURSOR_DELEGATE_HARD_CAP_MS";
-      err.message += " cursor-agent does not stream shell output over ACP, so a long-running command emits"
-        + ` nothing until it exits. Split the command, run it in the background and poll, or raise ${knob}.`;
+      notes.push(" A long-running command can emit nothing over ACP until it exits."
+        + " Split the command or raise GROK_DELEGATE_HARD_CAP_MS (or CURSOR_DELEGATE_HARD_CAP_MS); a command left in the background stops when the turn ends.");
     }
-    // Opt-in: the frames land in the caller's context and nothing there is actionable — the
-    // forensics above already carry that. Raw frames only help someone debugging the bridge.
+    // Opt-in: raw frames add nothing actionable to the caller's context beyond the forensics
+    // above; they help only someone debugging the bridge.
     const frames = transcriptFrames();
     if (frames > 0) {
       try {
         const transcript = client.getTranscript?.(frames);
-        if (transcript) err.message += `\n\n--- recent ACP transcript (last ${frames} frames) ---\n` + transcript;
+        if (transcript) notes.push(`\n\n--- recent ACP transcript (last ${frames} frames) ---\n` + transcript);
       } catch {}
     }
-    throw err;
   } finally {
+    // The turn is decided: from here a cancel finds nothing running.
+    try { onTurnEnd?.(); } catch {}
     clearInterval(heartbeat);
     signal?.removeEventListener("abort", onAbort);
     try { supervisor.finish(); } catch {}
-    // Deliberately not awaited: stop() waits for the child to exit, and every turn — success as
-    // much as failure — would pay that before returning. Nothing here reads whether it landed.
-    Promise.resolve(client.stop()).catch(() => {});
+    // Awaited: a host may close stdin on the result, and on Windows the server's exit does not take
+    // a running agent with it (server.smoke.test.js). A stop that cannot confirm the exit is noted.
+    const exited = await client.stop();
+    if (exited === false) {
+      const pid = client.child?.pid;
+      const note = `the bridge stopped the agent${pid ? ` (pid ${pid})` : ""} but could not confirm that it and its processes exited; they may still be running.`;
+      if (failure) failure.notes.push(` Note: ${note}`);
+      else if (out) (out.protocolWarnings ??= []).push(note);
+    }
   }
+  // After teardown, so the exit note it adds is in the message.
+  const { cause, reason, notes } = /** @type {NonNullable<typeof failure>} */ (failure);
+  throw makeError(reason, (cause?.message || String(cause)) + notes.join(""), { code: cause?.code, cause });
 }

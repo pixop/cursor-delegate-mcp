@@ -6,6 +6,427 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `delegate_start` and `delegate_poll` remain available for hosts with short MCP request deadlines
+  that do not use the MCP Tasks extension; behavior matches the pre-upstream async job API.
+- `node src/server.js` with no `DELEGATE_ENGINE` (Pixop tunnel and legacy installs) defaults to
+  `cursor-agent acp` and `composer-2.5`. The `cursor-delegate-mcp` binary sets the same profile
+  explicitly; `grok-delegate-mcp` and the Claude plugin entrypoint set `DELEGATE_ENGINE=grok`.
+- `CURSOR_DELEGATE_TRANSCRIPT`, `CURSOR_DELEGATE_HANDSHAKE_MS`, and `CURSOR_DELEGATE_HARD_CAP_MS`
+  are accepted as aliases of the `GROK_DELEGATE_*` names.
+
+## [4.1.0] - 2026-12-02
+
+### Changed
+
+- A resume with no `model` keeps the model the session ran on. When the account no longer offers
+  it, `grok-4.7` runs and `protocolWarnings` says so.
+- Subagents are off in every mode.
+- When the agent stops to ask, `result` is what it said before the question.
+- A resume of a session the agent does not have reads "the agent has no session <id>" in
+  `protocolWarnings` and in failure notes.
+- A refused setting in wording the bridge does not recognise is settled by selecting the bare
+  model id, instead of failing the delegation.
+- The server instructions and the skill name `git status` beside the diff.
+
+### Fixed
+
+- The hard-cap error no longer advises running the command in the background, where it stops
+  with the turn.
+- The technical reference states the launch command, the settings sent with a model, the
+  session's always-approve and the agent's environment; the delegate reference lists every
+  `protocolWarnings` kind.
+
+## [4.0.0] - 2026-12-01
+
+The plugin moves from the Cursor CLI to Grok Build and takes the name `grok-delegate-mcp`.
+
+### Changed
+
+- The npm package, binary and MCP server are `grok-delegate-mcp`
+  (`io.github.andreilungeanu/grok-delegate-mcp` in the MCP Registry), the Claude Code, Codex and
+  Copilot plugin is `grok-delegate`, the Antigravity plugin is `delegate-to-grok`, and the
+  repository is `andreilungeanu/grok-delegate-mcp`. `cursor-delegate-mcp` on npm ends at 3.5.0.
+- In Claude Code the marketplace's `renames` map carries an installed `cursor-delegate` over to
+  `grok-delegate`; run `/plugin install grok-delegate@<marketplace>` once. Tool names become
+  `mcp__plugin_grok-delegate_grok-delegate__delegate`, `__cancel` and `__doctor`; permission
+  rules written for the old names need rewriting.
+- The environment variables are `GROK_DELEGATE_TRANSCRIPT`, `GROK_DELEGATE_HANDSHAKE_MS` and
+  `GROK_DELEGATE_HARD_CAP_MS`. The `CURSOR_DELEGATE_*` names are no longer read.
+- The default model is `grok-4.7` where the account has it, else the model the session opens on.
+- The bridge launches `grok agent --no-leader stdio` when `grok` is on PATH, else
+  `cursor-agent acp`, with the agent's self-update off.
+- `model` takes the bare id. An id that carries bracketed settings fails with `unknown-model`
+  and the list of models on offer.
+- `effort`, `fast` and `context` are sent as settings of the model. An effort the model
+  refuses fails with `invalid-effort`; a refused `fast` or `context` the caller asked for comes
+  back in `protocolWarnings`.
+- `ask` and `plan` run without subagents.
+- Delegated runs stay out of Grok Build's cross-session memory unless `GROK_MEMORY` is set.
+- A resume the agent opens in another folder than `workspace` fails with
+  `resume-workspace-mismatch` and runs nothing.
+- `doctor` reads login, plan, version and mode names from the Grok Build CLI.
+- `filesReportedByEditTools` leaves out a write the CLI refused.
+- `resultSource` is left out when the turn ended on a question.
+- The steps of a plan stay out of todo progress in `plan` and `ask`.
+- The tool descriptions, skill, README, technical reference, terms and privacy pages describe
+  Grok Build.
+
+### Added
+
+- `questions`: the agent's clarifying questions, with their options, when it stopped to ask.
+  Answer by resuming the session in the same mode.
+- `doctor` reports `usage` (`period`, `usedPercent`, `resetsAt`) from `grok usage`.
+- A warning in `protocolWarnings` names the background tasks that were still running when the
+  turn ended and stopped with the agent.
+
+### Fixed
+
+- A subagent's session updates stay out of the delegation's result and progress.
+- On Windows a file without a PATHEXT extension is not taken for the launcher; elsewhere the
+  launcher must be executable.
+- `doctor` reads the plan only from a usage report the CLI marks ok.
+- A failed launch points at installing Grok Build and `grok login`.
+
+## [3.5.0] - 2026-12-01
+
+### Fixed
+
+- Delegations run on Grok Build 2.0, the CLI `cursor-agent` launches once the Cursor CLI has
+  switched to it. 3.4.0 ended each one with
+  `Invalid params (session/set_config_option JSON-RPC -32602)`.
+- `mode: plan` on Grok Build returns the plan the agent hands over in `_x.ai/exit_plan_mode`.
+- Resuming a session Grok Build no longer has starts a fresh session and says so in
+  `protocolWarnings`.
+
+### Changed
+
+- An agent error carries the reason from `error.data.detail` or a string `error.data`.
+- On Grok Build `fast` and `context` come back in `protocolWarnings` as options the model does
+  not have, `effort` fails before the prompt, and the todo list arrives as `plan.entries`.
+
+## [3.4.0] - 2026-11-25
+
+### Added
+
+- `doctor` reports whether `cursor-agent` is logged in (`auth.status`, from `cursor-agent status`),
+  the subscription tier (`auth.plan`) and a newer CLI release (`agent.latestVersion`, from
+  `cursor-agent about`), and takes a `workspace` argument it checks and opens the deep session in.
+- `doctor deep` checks that the account offers the default model.
+- `doctor` lists what needs action in `warnings`: launcher missing or silent, not logged in, a
+  newer CLI, a missing workspace, a failed handshake, a default model the account lacks.
+
+### Changed
+
+- `doctor` output follows the shape shared with `codex-delegate-mcp` and `agy-delegate-mcp`.
+  `agent.handshake` is replaced by top-level `session` (`ok`, `error`, `modes`) and `models`
+  (`default`, `defaultAvailable`, `current`, `available`, `currentModelOptions`).
+- `doctor` leaves out what rarely changes a diagnosis: the client's capabilities, the runtime
+  section, the agent's ACP protocol version and capabilities, and unset environment variables.
+- The package, plugin and server descriptions present the plugin as bringing Composer and Grok
+  into a council: second opinions first, then handoff.
+
+## [3.3.0] - 2026-11-25
+
+### Added
+
+- Server info carries a title, a description and the repository URL, and each tool has a title.
+  The server advertises `tools.listChanged: false`.
+
+### Changed
+
+- `delegate`, `cancel` and `doctor` reject an unknown input field instead of dropping it. A
+  misspelled `resumeSessionId` started a new session.
+- The delegate skill covers second opinions and model comparisons as well as handoff, at about a
+  third of its former length. It no longer scales delegation by task size or carries a Security
+  section. `reference.md` keeps result fields and failure reasons; the effort-option rules, the
+  progress format and the timeout overrides moved to TECHNICAL.md, and the `contextFiles` trust
+  note to SECURITY.md.
+- The `delegate` description and the server instructions open with asking Cursor as well as
+  delegating to it: `mode: "ask"` gives a second opinion, and parallel calls with the same brief
+  compare views.
+- The plugin, marketplace, npm and MCP Registry descriptions name both uses.
+- The MCP SDK is pinned to 2.4.0.
+
+### Fixed
+
+- The README's MCP Registry badge points at the v0.1 search, and `server.json` is indented
+  consistently.
+
+## [3.2.0] - 2026-11-24
+
+### Changed
+
+- A stop kills cursor-agent's process tree once and waits up to 5 s for cursor-agent to exit; on
+  Windows `taskkill` first gets up to 5 s of its own. A stop that cannot confirm the exit is final,
+  and the result warns `the bridge stopped cursor-agent (pid <pid>) but could not confirm that
+  cursor-agent and its processes exited; they may still be running.`, where it said the bridge did
+  not see cursor-agent exit and a later stop tried again.
+- A force cancel whose kill cannot confirm the exit reports `cancelled`, and the session is no
+  longer kept for another force.
+- Shutdown stops every agent, waits for the stops, and exits with the code of whatever triggered it
+  first. SIGINT, SIGTERM and SIGHUP trigger it on Windows too. A later signal waits for the same
+  stop, where a second signal killed each agent's process group and exited at once.
+- A stopped task's status message carries a note only when the run started a fresh session after a
+  failed resume. A stop that cannot confirm cursor-agent exited is reported in the delegate result's
+  `protocolWarnings`.
+- An `agent-error` message ends with the request and JSON-RPC code cursor-agent answered with, as in
+  `(session/new JSON-RPC -32603)`, and so does the note of a resume that failed for a session that
+  still exists. The skill reference describes `agent-error` as an error answer named with its code,
+  where it called every such code a rejected argument.
+- The `model` field and the skill reference name only the default model and point to
+  `doctor deep:true` for the ids an account offers.
+
+### Removed
+
+- `CURSOR_DELEGATE_IDLE_MS`, the opt-in mid-turn idle guard (off by default), and its `idle-timeout`
+  reason. doctor no longer reports it.
+- `ACP_LOG_SIZE`. The flight recorder keeps exactly the frames `CURSOR_DELEGATE_TRANSCRIPT` shows,
+  and records only while it is set. doctor no longer reports it.
+- The protocol warning for each malformed plan or todo value. A plan entry or todo without string
+  content is still dropped, and a priority or status outside the ACP values still removed.
+
+### Fixed
+
+- On Windows a `taskkill` that fails or runs past 5 s is followed by a kill of the launcher by its
+  handle, and the result warns that cursor-agent and its processes may still be running. A failed
+  `taskkill` went unreported.
+- `resumeSessionId` is trimmed, and a blank one starts a new session, as in agy-delegate-mcp. Both
+  were sent to cursor-agent as given.
+
+### Internal
+
+- `src/proc.js` and `src/shutdown.js` are the same in agy-delegate-mcp, cursor-delegate-mcp and
+  codex-delegate-mcp.
+- `npm test` runs the test files named on the command line, without a deadline.
+- The result and doctor shapes the tests check are in `test/output-shapes.js`.
+- Tests of limits, options and source layout the code no longer has are removed.
+
+## [3.1.1] - 2026-11-24
+
+### Changed
+
+- A finished task is kept for its hour however many finish, where only the last 100 were kept.
+- `cancel` tells every session the server has seen from an unknown id, where only the last 500
+  sessions were kept.
+
+### Fixed
+
+- The server shuts down, stopping its agents, when its stdio transport closes. When the server's
+  stdout broke, as it does when the host dies, the transport paused stdin, no stdin EOF arrived,
+  and the server and the agent kept running.
+- A completed task's result carries `resultType: "complete"`, as the `tools/call` result it stands
+  for, which the tasks extension's client schema requires.
+- A task id resumes its session for as long as the server runs, not only for the hour its task is
+  kept.
+- A finished task's status message is its error, or none, instead of its last progress line.
+- `tasks/update` refuses a request with no `inputResponses`.
+
+## [3.1.0] - 2026-11-24
+
+### Changed
+
+- A stopped task's status message stays `cancelled; resume with resumeSessionId <id>` after the
+  run ends, where it became the run's `delegate failed [aborted]` error. It gains a note when the
+  run had started a fresh session after a failed resume, or when the stop did not see cursor-agent
+  exit.
+- A process the server would start after shutdown began fails with `spawn-failed` instead of
+  starting.
+- A stop counts as done once cursor-agent's exit was seen and its tree kill finished. On Windows it
+  waits for `taskkill` to finish with the tree.
+- A shutdown signal that arrives after stdin closed sets the exit code and waits for the agents to
+  be stopped, where it exited at once. Only a second signal skips that wait.
+- An aborted `doctor` version probe returns once its stop saw the probe exit: up to 4 s, where it
+  was 2 s.
+
+### Fixed
+
+- A shutdown signal during `doctor` with `deep: true` stops the agent doctor starts for its
+  handshake, rather than exiting with it running.
+- A delegation that fails, times out or is aborted during setup sends cursor-agent nothing more: a
+  reply that arrives afterwards no longer goes on to change the session's model, effort or mode, or
+  to send the prompt. In task mode a handshake timeout fails the call, rather than answering it
+  with a task id.
+- A cancel before the prompt ends the delegation at once with `stopReason: "cancelled"`, rather
+  than waiting on the setup request in flight.
+- A delegation aborted or timed out during setup sends no progress notifications after its call
+  returned.
+- Text cursor-agent sends while `contextFiles` are read stays out of `result`.
+- The note that cursor-agent may still be running and the resume hint reach the caller whatever
+  cursor-agent's side threw, a frozen error or a value that is not an Error included.
+
+## [3.0.1] - 2026-11-23
+
+### Fixed
+
+- A delegation stopped with TaskStop in Claude Code can be resumed: `resumeSessionId` takes the
+  task's server-side id, the only id Claude Code tells the model. `cancel` takes it too and
+  reaches only that task's turn.
+
+### Changed
+
+- The `aborted` error drops the last tool call, frame age, todos and edited files: no host
+  receives a response to a request it cancelled. The skill reference no longer lists `aborted`.
+
+## [3.0.0] - 2026-11-23
+
+`delegate` no longer holds your agent while Cursor works. In an interactive Claude Code CLI session
+it runs as an MCP task, and the Antigravity plugin runs it in the background: your agent stays free
+to plan, review or start the next delegation, and Cursor's result arrives when its turn ends. Codex
+and other hosts keep the blocking call. One thing changes on upgrade in Claude Code: the
+`delegate` call returns before Cursor has finished, and its result comes back as a task
+notification.
+
+### Added
+
+- The server serves the MCP Tasks extension (`io.modelcontextprotocol/tasks`, 2026-07-28) to a
+  request that lists it: `tasks/get`, `tasks/update` and `tasks/cancel`. A finished task's result
+  is kept for an hour, up to 100 tasks.
+
+### Changed
+
+- **Breaking: in an interactive Claude Code CLI session, `delegate` runs as an MCP task.** The call
+  returns once cursor-agent has the prompt, and the same result arrives as a task notification
+  when the turn ends. Progress shows as the task's status message in `/tasks`, and stopping the
+  task cancels the turn and stops cursor-agent. An argument cursor-agent rejects still fails the
+  call before the prompt. A request that does not list the extension, as Codex's and
+  Antigravity's do not, is answered with the result, as before.
+  `CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND=1` makes Claude Code wait for the result in the call.
+- The Antigravity plugin runs `delegate` in the background (`tools.delegate.background: "always"`):
+  Antigravity hands the call back to the model at once and wakes it with the result.
+  `timeoutSeconds` still bounds the call.
+
+## [2.11.0] - 2026-11-23
+
+### Added
+
+- `doctor` reports `client.protocolVersion`: `2026-07-28`, or the 2025-era revision the host
+  negotiated.
+
+### Changed
+
+- MCP SDK v2 (`@modelcontextprotocol/server` 2.4.0): the server takes 2025-era and 2026-07-28
+  hosts. The runtime dependencies are this package and `zod`.
+- A delegation returns once cursor-agent has exited, about 0.1 s after the turn ends. A host that
+  closes stdin on the result, as a one-shot run does, exits the server, which on Windows left a
+  cursor-agent still being killed running.
+
+### Fixed
+
+- An agent whose exit is not seen after the kill is killed once more, by the delegation and by
+  server shutdown. A delegation that still sees no exit says so in `protocolWarnings` or its
+  error.
+- `cancel` reports `not-running` for a turn that has ended while its agent is being stopped, and
+  leaves its result alone. `force` leaves a turn that ends during its grace to that turn's own
+  teardown.
+- `doctor` on a 2025-era connection reports the identity and revision from `initialize`, even
+  when a request carries per-request envelope keys.
+- On Windows, quotes and empty arguments in `ACP_AGENT_ARGS` reach cursor-agent when
+  `cursor-agent.cmd` forwards to its `.ps1` through Windows PowerShell 5.1.
+- The Claude plugin manifest names its image `icon`, the field Anthropic's plugin directory reads.
+
+## [2.10.0] - 2026-11-22
+
+### Changed
+
+- On Windows, `cursor-agent` starts without cmd.exe. `cursor-agent.cmd` (and its copy `agent.cmd`)
+  only forwards to `cursor-agent.ps1`, which the bridge now runs through `powershell.exe -File`, so
+  `!`, `%VAR%`, `^` and quotes in `ACP_AGENT_ARGS` reach the agent unchanged.
+
+### Fixed
+
+- Progress lines and stall errors name the command or path of the last tool call, which
+  cursor-agent sends on the `tool_call_update`, capped at 200 characters.
+- Windows launch:
+  - A launcher path or `ACP_AGENT_ARGS` argument with spaces arrives whole, including a quoted
+    section inside an argument (`--log-file="C:\a b\x.log"`).
+  - A `.ps1` `ACP_AGENT_COMMAND` runs through PowerShell instead of opening with its file
+    association.
+  - A Store app execution alias on `PATH`, such as `pwsh`, is found.
+  - Node 24 prints no DEP0190 deprecation warning.
+- `doctor` reports the agent's version for a launcher prefix such as `node index.js acp`, and for a
+  `.ps1` launcher.
+- `doctor` stops its version probe and handshake when the host aborts and returns once they have
+  exited. A server shutdown stops them too.
+- `cancel`:
+  - a cancel during session setup keeps the prompt from being sent;
+  - `force` kills only the turns running when it arrived, not a resume that started during its
+    grace;
+  - a blank `sessionId` is rejected, and surrounding whitespace is trimmed.
+- On SIGHUP (a closed terminal) the server stops its agents before exiting. The stdin close that
+  follows a hangup does not cut that wait short.
+- The SessionStart hook sends npm's output to stderr, keeping the install summary out of the
+  session context.
+
+### Internal
+
+- Lockfile: hono 4.13.18.
+
+## [2.9.0] - 2026-11-22
+
+### Fixed
+
+- A missing cursor-agent on Windows is reported as `spawn-failed` with the install hint, and
+  `doctor` reports `found: false`. Launched through cmd.exe it read as `agent-exit` quoting cmd's
+  "is not recognized" line, and `doctor` reported `found: true`.
+- `cancel` with `force` returns as soon as the turn settles, in about 60 ms, instead of waiting out
+  its 5 s grace.
+
+## [2.8.0] - 2026-11-08
+
+### Added
+
+- Antigravity plugin, listed as Delegate to Cursor:
+  `agy plugin install https://github.com/andreilungeanu/cursor-delegate-mcp`. It sets
+  `timeoutSeconds` to 21660 s, a minute past the hard cap; Antigravity otherwise ends a tool call
+  after 180 s.
+
+### Changed
+
+- Copilot CLI installs from the plugin marketplace:
+  `copilot plugin marketplace add andreilungeanu/cursor-delegate-mcp`, then
+  `copilot plugin install cursor-delegate@cursor-delegate-mcp`. Copilot deprecates direct
+  repository installs. Copilot's manifest moved from the repository root to
+  `.github/plugin/plugin.json`.
+
+### Fixed
+
+- The Copilot plugin's server starts. Copilot runs it inside the plugin folder, a copy of this
+  repository, where `npx -y cursor-delegate-mcp@X.Y.Z` matched the pin to the folder's own
+  `package.json` and failed with `'cursor-delegate-mcp' is not recognized`. The Copilot, Codex and
+  Antigravity configs pin `npm:cursor-delegate-mcp@X.Y.Z`, which npx always fetches. Existing
+  installs pick it up with `copilot plugin update cursor-delegate`.
+
+### Internal
+
+- The test suite passes under Windows' default PowerShell execution policy and removes its
+  temporary plugin folders.
+
+## [2.7.0] - 2026-11-07
+
+### Changed
+
+- The default hard cap on a single delegation (`CURSOR_DELEGATE_HARD_CAP_MS`) is 6 h, up from 1 h,
+  so long research and refactor runs fit in one call. Longer work continues in another run with
+  `resumeSessionId`.
+
+### Fixed
+
+- Codex lets a `delegate` call run to the hard cap. Codex times an MCP tool call by wall clock,
+  300 s by default, whatever progress the server reports; the Codex plugin now sets
+  `tool_timeout_sec` to 21660 s, a minute past the hard cap, so the bridge's `hard-cap` error
+  arrives first. A server added by hand under `[mcp_servers.cursor-delegate]` in Codex's
+  `config.toml` takes the same key. Reported in #20.
+
+### Security
+
+- Lockfile bumps of `zod` to 4.6.7, `body-parser` to 2.4.0, `fast-uri` to 3.1.9, `ip-address` to
+  10.7.6, `qs` to 6.17.1 and `@hono/node-server` to 2.1.6, clearing the high advisories
+  GHSA-mrhx-c7xc-m3w5 and GHSA-27r3-jxmh-p828, the moderate GHSA-rmxm-3fg6-px4f,
+  GHSA-w74x-v6f9-j3xg, GHSA-wjr9-j795-jxcr, GHSA-rxp7-6hxx-x8q5 and GHSA-6pq8-jhm2-2vcw, and the
+  low GHSA-333x-w4r6-6crp and GHSA-xhq7-xmqj-769h.
+
 ## [2.6.0] - 2026-10-22
 
 ### Fixed

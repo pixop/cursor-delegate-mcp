@@ -13,8 +13,8 @@ import {
   workspaceKey,
 } from "../src/checkpoint.js";
 import { buildServer } from "../src/server.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
+import { Client } from "@modelcontextprotocol/client";
 import { DEFAULT_MODEL } from "../src/delegate.js";
 
 const payload = (res) => JSON.parse(res.content[0].text);

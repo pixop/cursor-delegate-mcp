@@ -12,12 +12,12 @@ function lines(buf) { return buf.split("\n").filter(Boolean).map((l) => JSON.par
 // set across that call, not across the whole test. Every test below that reads the ring buffer
 // asks for it the way someone debugging the bridge would.
 function recordingPeer(input, output, handlers = {}) {
-  const prev = process.env.CURSOR_DELEGATE_TRANSCRIPT;
-  process.env.CURSOR_DELEGATE_TRANSCRIPT = "50";
+  const prev = process.env.GROK_DELEGATE_TRANSCRIPT;
+  process.env.GROK_DELEGATE_TRANSCRIPT = "50";
   try { return new JsonRpcPeer(input, output, handlers); }
   finally {
-    if (prev === undefined) delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
-    else process.env.CURSOR_DELEGATE_TRANSCRIPT = prev;
+    if (prev === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prev;
   }
 }
 
@@ -118,6 +118,39 @@ test("error response keeps the code and the nested data.message", async () => {
   });
 });
 
+async function rejection(error) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let written = "";
+  output.on("data", (c) => { written += c.toString(); });
+  const peer = new JsonRpcPeer(input, output, {});
+  const p = peer.request("session/load", {});
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines(written)[0].id, error }) + "\n");
+  return p.then(() => assert.fail("expected a rejection"), (err) => err);
+}
+
+test("error response reads a string data as the reason", async () => {
+  const err = await rejection({ code: -32602, message: "Invalid params", data: "unknown config option: fast" });
+  assert.equal(err.message, "Invalid params: unknown config option: fast");
+  assert.equal(err.code, -32602);
+  assert.equal(err.dataCode, undefined);
+});
+
+test("error response keeps data.detail and data.code", async () => {
+  const err = await rejection({
+    code: -32603, message: "Path not found.",
+    data: { detail: "The system cannot find the path specified. (os error 3)", code: "FS_NOT_FOUND" },
+  });
+  assert.equal(err.message, "Path not found: The system cannot find the path specified. (os error 3)");
+  assert.equal(err.code, -32603);
+  assert.equal(err.dataCode, "FS_NOT_FOUND");
+});
+
+test("error response with no data keeps the message as sent", async () => {
+  const err = await rejection({ code: -32603, message: "Path not found." });
+  assert.equal(err.message, "Path not found.");
+});
+
 test("malformed JSON line is ignored without crashing", async () => {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -164,13 +197,13 @@ test("records inbound and outbound frames with direction tags", async () => {
   peer.close();
 });
 
-test("ring buffer trims to ACP_LOG_SIZE", () => {
-  const prev = process.env.ACP_LOG_SIZE;
-  process.env.ACP_LOG_SIZE = "3";
+test("the recorder keeps the last frames the transcript asks for", () => {
+  const prev = process.env.GROK_DELEGATE_TRANSCRIPT;
+  process.env.GROK_DELEGATE_TRANSCRIPT = "3";
   try {
     const input = new PassThrough();
     const output = new PassThrough();
-    const peer = recordingPeer(input, output);
+    const peer = new JsonRpcPeer(input, output, {});
     for (let i = 0; i < 5; i++) peer.notify("ping", { n: i });
     const log = peer.getLog();
     assert.equal(log.length, 3);
@@ -178,14 +211,14 @@ test("ring buffer trims to ACP_LOG_SIZE", () => {
     assert.match(log[2].line, /"n":4/);
     peer.close();
   } finally {
-    if (prev === undefined) delete process.env.ACP_LOG_SIZE;
-    else process.env.ACP_LOG_SIZE = prev;
+    if (prev === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prev;
   }
 });
 
-test("recording stays off until CURSOR_DELEGATE_TRANSCRIPT asks for it", () => {
-  const prev = process.env.CURSOR_DELEGATE_TRANSCRIPT;
-  delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
+test("recording stays off until GROK_DELEGATE_TRANSCRIPT asks for it", () => {
+  const prev = process.env.GROK_DELEGATE_TRANSCRIPT;
+  delete process.env.GROK_DELEGATE_TRANSCRIPT;
   try {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -195,51 +228,16 @@ test("recording stays off until CURSOR_DELEGATE_TRANSCRIPT asks for it", () => {
     assert.equal(peer.getLog().length, 0, "the default must retain nothing nobody reads");
     peer.close();
   } finally {
-    if (prev === undefined) delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
-    else process.env.CURSOR_DELEGATE_TRANSCRIPT = prev;
-  }
-});
-
-// ACP_LOG_SIZE keeps bounding retention, so 0 still wins over a requested transcript.
-test("ACP_LOG_SIZE=0 disables recording", () => {
-  const prev = process.env.ACP_LOG_SIZE;
-  process.env.ACP_LOG_SIZE = "0";
-  try {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const peer = recordingPeer(input, output);
-    peer.notify("ping", {});
-    input.write(JSON.stringify({ jsonrpc: "2.0", method: "pong" }) + "\n");
-    assert.equal(peer.getLog().length, 0);
-    assert.equal(peer.formatLog(), "");
-    peer.close();
-  } finally {
-    if (prev === undefined) delete process.env.ACP_LOG_SIZE;
-    else process.env.ACP_LOG_SIZE = prev;
-  }
-});
-
-test("a malformed ACP_LOG_SIZE keeps the default instead of disabling recording", () => {
-  const prev = process.env.ACP_LOG_SIZE;
-  process.env.ACP_LOG_SIZE = "not-a-number";
-  try {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const peer = recordingPeer(input, output);
-    peer.notify("ping", {});
-    assert.equal(peer.getLog().length, 1, "a typo must not silently turn the transcript off");
-    peer.close();
-  } finally {
-    if (prev === undefined) delete process.env.ACP_LOG_SIZE;
-    else process.env.ACP_LOG_SIZE = prev;
+    if (prev === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prev;
   }
 });
 
 // "true" is the most natural value to set, and Number("true") > 0 is false — the flag used to
 // disable exactly what the setter was asking for.
-test("a non-numeric CURSOR_DELEGATE_TRANSCRIPT records instead of disabling", () => {
-  const prev = process.env.CURSOR_DELEGATE_TRANSCRIPT;
-  process.env.CURSOR_DELEGATE_TRANSCRIPT = "true";
+test("a non-numeric GROK_DELEGATE_TRANSCRIPT records instead of disabling", () => {
+  const prev = process.env.GROK_DELEGATE_TRANSCRIPT;
+  process.env.GROK_DELEGATE_TRANSCRIPT = "true";
   try {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -248,17 +246,17 @@ test("a non-numeric CURSOR_DELEGATE_TRANSCRIPT records instead of disabling", ()
     assert.equal(peer.getLog().length, 1, "a boolean-ish value must enable recording, not disable it");
     peer.close();
   } finally {
-    if (prev === undefined) delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
-    else process.env.CURSOR_DELEGATE_TRANSCRIPT = prev;
+    if (prev === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prev;
   }
 });
 
 // The no-argument case falls through to the default parameter, which reads the ambient
-// environment: with CURSOR_DELEGATE_TRANSCRIPT exported for a debugging session it answered
+// environment: with GROK_DELEGATE_TRANSCRIPT exported for a debugging session it answered
 // that value, not 0, and the assertion below failed for reasons that had nothing to do with it.
 test("transcriptFrames parses the env forms", () => {
-  const prev = process.env.CURSOR_DELEGATE_TRANSCRIPT;
-  delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
+  const prev = process.env.GROK_DELEGATE_TRANSCRIPT;
+  delete process.env.GROK_DELEGATE_TRANSCRIPT;
   try {
     assert.equal(transcriptFrames(undefined), 0);
     assert.equal(transcriptFrames(""), 0);
@@ -269,8 +267,8 @@ test("transcriptFrames parses the env forms", () => {
     assert.equal(transcriptFrames("7.9"), 7);
     assert.equal(transcriptFrames("true"), 50, "an unparseable value reads as on at the default depth");
   } finally {
-    if (prev === undefined) delete process.env.CURSOR_DELEGATE_TRANSCRIPT;
-    else process.env.CURSOR_DELEGATE_TRANSCRIPT = prev;
+    if (prev === undefined) delete process.env.GROK_DELEGATE_TRANSCRIPT;
+    else process.env.GROK_DELEGATE_TRANSCRIPT = prev;
   }
 });
 
@@ -315,8 +313,7 @@ test("malformed inbound line is still recorded", async () => {
 
 test("onActivity fires for a parsed frame and not for anything else on the wire", async () => {
   // The supervisor reads this as "the protocol advanced", and the stall message it feeds calls it
-  // "Last ACP frame". A launcher banner, a blank line and a half-written frame are none of those,
-  // and counting them let a chatty launcher hold the idle guard open indefinitely.
+  // "Last ACP frame". A launcher banner, a blank line and a half-written frame are none of those.
   const input = new PassThrough();
   const output = new PassThrough();
   let count = 0;

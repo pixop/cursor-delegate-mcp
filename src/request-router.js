@@ -1,59 +1,39 @@
-const ACK_METHODS = new Set(["cursor/task", "cursor/generate_image"]);
-
 /**
  * @param {{
  *   respond: (id: any, result: any) => void,
  *   respondError: (id: any, code: number, message: string) => void,
- *   onCreatePlan?: (body: any) => void,
- *   onTodos?: (body: any) => void,
- *   mode?: string,
- *   log?: (entry: any) => void,
+ *   onPlanHandoff?: (planContent: any) => void,
+ *   onQuestions?: (questions: any, toolCallId?: any) => void,
  * }} deps
  */
-export function createRequestRouter({ respond, respondError, onCreatePlan, onTodos, mode = "agent", log = () => {} }) {
+export function createRequestRouter({ respond, respondError, onPlanHandoff, onQuestions }) {
   return async function handle(id, method, params) {
     try {
       if (method === "session/request_permission") {
         const opts = params?.options || [];
-        // The two allow kinds only. Taking opts[0] when neither is offered returned a reject
-        // id under a `selected` outcome, which the agent reads as an approval of the denial —
-        // a silent skip from a bridge that advertises auto-approval.
+        // Allow kinds only: opts[0] can be a reject option, and selecting it silently denies.
         const pick =
           opts.find((o) => o.kind === "allow_always") ||
           opts.find((o) => o.kind === "allow_once");
-        // Selecting nothing is not a selection: an options-less request answered with
-        // optionId undefined is a malformed ACP response, and a request offering no allow
-        // option is one this bridge can approve nothing in. Say cancelled to both and let the
-        // agent decide what to do about it.
+        // With no allow option there is nothing to select; cancelled is the valid ACP answer.
         if (!pick?.optionId) return respond(id, { outcome: { outcome: "cancelled" } });
         return respond(id, { outcome: { outcome: "selected", optionId: pick.optionId } });
       }
-      if (method === "cursor/create_plan") {
-        onCreatePlan?.({
-          overview: params?.overview,
-          plan: params?.plan,
-          name: params?.name,
-          raw: params,
-        });
-        const outcome = mode === "agent" ? "accepted" : "rejected";
-        return respond(id, { outcome: { outcome } });
+      if (method === "_x.ai/exit_plan_mode") {
+        onPlanHandoff?.(params?.planContent);
+        // Grok Build 2.0.6 keeps the plan and ends the turn on an error reply; a result without an
+        // approval reads as a request to revise, and the agent asks again (measured with {}).
+        return respondError(id, -32601, "The bridge does not approve a plan exit; the plan is kept.");
       }
-      if (method === "cursor/update_todos") {
-        onTodos?.({ todos: params?.todos, merge: params?.merge, toolCallId: params?.toolCallId });
-        log({ method, params });
-        if (id == null) return;
-        // The documented response is {outcome:{outcome:"accepted", todos}}; the bare {} we
-        // have always sent is accepted by cursor-agent, so it stays until that changes.
-        return respond(id, {});
-      }
-      if (ACK_METHODS.has(method)) {
-        log({ method, params });
-        return respond(id, {});
+      if (method === "_x.ai/ask_user_question") {
+        onQuestions?.(params?.questions, params?.toolCallId);
+        // Grok Build 2.0.6 ends the turn on this reply and waits for the user, where a refusal or
+        // `cancelled` sends it on with an assumption of its own (measured). A resume answers.
+        return respond(id, { outcome: "chat_about_this", partial_answers: {} });
       }
       return respondError(id, -32601, `Unhandled method: ${method}`);
     } catch (err) {
-      // -32603, not -32000: ACP assigns -32000 to auth_required, and a bug on this side
-      // reported as "authenticate" sends the agent down a recovery path that cannot work.
+      // -32603, not -32000: ACP reserves -32000 for auth_required, which sends the agent to log in.
       if (id != null) return respondError(id, -32603, `Router error: ${err?.message || err}`);
     }
   };
