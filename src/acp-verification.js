@@ -162,6 +162,80 @@ export function readObservedModel(client, options) {
 }
 
 /**
+ * @param {import("./acp-client.js").AcpClient} client
+ * @param {any[]|undefined} options
+ */
+export function assertModelReadbackConsistent(client, options) {
+  const modelOpt = (Array.isArray(options) ? options : client.configOptions)
+    ?.find((o) => o?.id === "model");
+  const fromOpt = typeof modelOpt?.currentValue === "string"
+    ? bareModelId(modelOpt.currentValue)
+    : "";
+  const fromSession = typeof client.sessionModels?.currentModelId === "string"
+    ? bareModelId(client.sessionModels.currentModelId)
+    : "";
+  if (fromOpt && fromSession && fromOpt !== fromSession) {
+    throw makeError(
+      "unknown-model",
+      `Contradictory model readback: the model option reports ${JSON.stringify(fromOpt)}`
+        + ` but session metadata reports ${JSON.stringify(fromSession)}.`,
+    );
+  }
+}
+
+/**
+ * @param {any[]|undefined} options
+ * @param {string|undefined} effort
+ */
+export function assertEffortReadbackConsistent(options, effort) {
+  if (effort === undefined) return;
+  const inline = inlineSettingFromOptions(options, EFFORT_SETTING);
+  const map = effortSettings(options);
+  if (inline !== undefined && inline !== effort) {
+    throw makeError(
+      "invalid-effort",
+      `Cannot verify effort ${JSON.stringify(effort)}: inline model id reports ${JSON.stringify(inline)}.`,
+    );
+  }
+  if (map) {
+    const values = [...new Set(Object.values(map))];
+    if (values.length > 1 || (values.length === 1 && values[0] !== effort)) {
+      throw makeError(
+        "invalid-effort",
+        `Cannot verify effort ${JSON.stringify(effort)}: contradictory effort controls report ${JSON.stringify(map)}.`,
+      );
+    }
+  }
+}
+
+function effortSnapshotFromOptions(options) {
+  const efforts = { ...(effortSettings(options) ?? {}) };
+  const inline = inlineSettingFromOptions(options, EFFORT_SETTING);
+  if (inline !== undefined && efforts[EFFORT_SETTING] === undefined) {
+    efforts[EFFORT_SETTING] = inline;
+  }
+  return Object.keys(efforts).length > 0 ? efforts : undefined;
+}
+
+function verifyRestoredEfforts(options, snapshot, engine) {
+  if (!snapshot?.efforts) return;
+  for (const [id, value] of Object.entries(snapshot.efforts)) {
+    const map = effortSettings(options);
+    const inline = inlineSettingFromOptions(options, EFFORT_SETTING);
+    const live = map?.[id] ?? (id === EFFORT_SETTING ? inline : undefined);
+    if (live !== value) {
+      throw makeError(
+        "invalid-effort",
+        `Restored effort ${JSON.stringify(id)}=${JSON.stringify(value)} but observed ${JSON.stringify(live)}.`,
+      );
+    }
+  }
+  if (engine.inlineSettings && snapshot.efforts[EFFORT_SETTING]) {
+    assertEffortReadbackConsistent(options, snapshot.efforts[EFFORT_SETTING]);
+  }
+}
+
+/**
  * @param {any[]|undefined} options
  */
 export function observedFastTier(options) {
@@ -198,6 +272,7 @@ export function effectiveEffortProjection(options, requestedEffort, effortApplie
     const paramId = (Array.isArray(options) ? options : []).find((o) => o?.id === "model")?.currentValue;
     const inId = effortAppliedInline === true && inlineEffortMatches(paramId, requestedEffort);
     if (inId) {
+      assertEffortReadbackConsistent(options, requestedEffort);
       const effortMap = map ?? { [EFFORT_SETTING]: requestedEffort };
       return { scalar: requestedEffort, map: effortMap };
     }
@@ -242,6 +317,7 @@ export function effectiveEffortProjection(options, requestedEffort, effortApplie
  * @param {{ model: string, requestedModel?: string, effort?: string, fast: boolean, effortInline?: boolean }} expected
  */
 export function assertVerifiedPrePrompt(client, options, expected) {
+  assertModelReadbackConsistent(client, options);
   const effectiveModel = readObservedModel(client, options);
   if (!effectiveModel) {
     throw makeError(
@@ -266,6 +342,7 @@ export function assertVerifiedPrePrompt(client, options, expected) {
       .find((o) => o?.id === "model")?.currentValue;
     const inId = expected.effortInline === true && inlineEffortMatches(paramId, expected.effort);
     if (!inId) verifyRequestedEffort(options, effectiveModel, expected.effort);
+    else assertEffortReadbackConsistent(options, expected.effort);
   }
   const { scalar, map } = effectiveEffortProjection(
     options,
@@ -295,7 +372,15 @@ export async function applyConfig(client, sessionId, configId, value) {
 export function mergeConfigObservation(client, res) {
   const opts = optionsFrom(res);
   if (opts) client.configOptions = opts;
-  if (res?.models) client.sessionModels = res.models;
+  if (res?.models) {
+    client.sessionModels = res.models;
+  } else if (opts) {
+    const modelOpt = opts.find((o) => o?.id === "model");
+    const bare = typeof modelOpt?.currentValue === "string" ? bareModelId(modelOpt.currentValue) : "";
+    if (bare) {
+      client.sessionModels = { ...(client.sessionModels ?? {}), currentModelId: bare };
+    }
+  }
   return opts;
 }
 
@@ -310,8 +395,12 @@ export async function setModelId(client, sessionId, id) {
     if (err?.code !== -32601) throw err;
   }
   const res = await client.setModel(sessionId, id);
-  const opts = mergeConfigObservation(client, res);
-  if (opts) return opts;
+  mergeConfigObservation(client, res);
+  const want = bareModelId(id);
+  const observed = readObservedModel(client, client.configOptions);
+  if (observed === want) {
+    return Array.isArray(client.configOptions) ? client.configOptions : [];
+  }
   throw makeError(
     "unknown-model",
     `Cannot verify model ${JSON.stringify(id)}: the agent returned no config options after selection.`,
@@ -407,7 +496,7 @@ export function snapshotSessionSettings(client) {
   return {
     model: readObservedModel(client, client.configOptions),
     fast: fastCurrentValue(client.configOptions),
-    efforts: effortSettings(client.configOptions),
+    efforts: effortSnapshotFromOptions(client.configOptions),
   };
 }
 
@@ -423,7 +512,7 @@ export async function snapshotModelSessionSettings(client, sessionId, modelId) {
   return {
     model: modelId,
     fast: fastCurrentValue(options),
-    efforts: effortSettings(options),
+    efforts: effortSnapshotFromOptions(options),
   };
 }
 
@@ -437,34 +526,64 @@ export async function restoreSessionSettings(client, sessionId, snapshot, engine
   if (!snapshot?.model) return { ok: false, reason: "no baseline model" };
   let options = await setModelId(client, sessionId, snapshot.model);
   assertObservedModelIs(client, options, snapshot.model);
-  const wantFast = snapshot.fast ?? "false";
-  if (engine.inlineSettings) {
-    const tier = await selectModelInline(
-      client,
-      sessionId,
-      snapshot.model,
-      [{ name: "fast", value: wantFast, arg: "fast", asked: false }],
-      true,
-    );
-    if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
-    options = tier.options ?? options;
-    verifyFastTier(options, wantFast === "true");
-  } else if (hasFastOption(options)) {
-    const fastRes = await applyFastSeparate(client, sessionId, wantFast === "true");
-    if (fastRes.inlineFallback) return { ok: false, reason: "fast option missing during restore" };
-    options = fastRes.options ?? options;
-    verifyFastTier(options, wantFast === "true");
+  if (snapshot.fast !== undefined) {
+    const wantFast = snapshot.fast;
+    if (engine.inlineSettings) {
+      const tier = await selectModelInline(
+        client,
+        sessionId,
+        snapshot.model,
+        [{ name: "fast", value: wantFast, arg: "fast", asked: false }],
+        true,
+      );
+      if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
+      options = tier.options ?? options;
+      verifyFastTier(options, wantFast === "true");
+    } else if (hasFastOption(options)) {
+      const fastRes = await applyFastSeparate(client, sessionId, wantFast === "true");
+      if (fastRes.inlineFallback) return { ok: false, reason: "fast option missing during restore" };
+      options = fastRes.options ?? options;
+      verifyFastTier(options, wantFast === "true");
+    } else {
+      return { ok: false, reason: "baseline fast tier was not observed and cannot be restored" };
+    }
   }
   if (snapshot.efforts) {
-    for (const [id, value] of Object.entries(snapshot.efforts)) {
-      const r = await applyConfig(client, sessionId, id, value);
-      if (r.unsupported) return { ok: false, reason: `effort restore ${id} unsupported` };
-      options = mergeConfigObservation(client, r.res) ?? options;
+    const inlineEffort = snapshot.efforts[EFFORT_SETTING];
+    const hasListed = Array.isArray(options) && options.some(isThoughtLevel);
+    if (engine.inlineSettings && inlineEffort !== undefined && !hasListed) {
+      const tier = await selectModelInline(
+        client,
+        sessionId,
+        snapshot.model,
+        [
+          { name: EFFORT_SETTING, value: inlineEffort, arg: "effort", asked: false },
+          ...(snapshot.fast !== undefined
+            ? [{ name: "fast", value: snapshot.fast, arg: "fast", asked: false }]
+            : []),
+        ],
+        true,
+      );
+      if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
+      options = tier.options ?? options;
+    } else {
+      for (const [id, value] of Object.entries(snapshot.efforts)) {
+        const r = await applyConfig(client, sessionId, id, value);
+        if (r.unsupported) return { ok: false, reason: `effort restore ${id} unsupported` };
+        options = mergeConfigObservation(client, r.res) ?? options;
+      }
     }
   }
   assertObservedModelIs(client, options, snapshot.model);
-  const gotFast = fastCurrentValue(options);
-  if (gotFast !== wantFast) return { ok: false, reason: `fast restored ${gotFast} expected ${wantFast}` };
+  try {
+    verifyRestoredEfforts(options, snapshot, engine);
+  } catch (err) {
+    return { ok: false, reason: err?.message || String(err) };
+  }
+  if (snapshot.fast !== undefined) {
+    const gotFast = fastCurrentValue(options);
+    if (gotFast !== snapshot.fast) return { ok: false, reason: `fast restored ${gotFast} expected ${snapshot.fast}` };
+  }
   return { ok: true, options };
 }
 
@@ -550,7 +669,7 @@ export async function probeModelCapabilities(client, sessionId, modelId, engine)
     }
 
     const fastVariant = advertisedFastTrueVariant(options, modelId);
-  if (hasFastOption(options) || (engine.inlineSettings && fastVariant)) {
+  if (hasFastOption(options) || engine.inlineSettings) {
       try {
         let fastOpts;
         if (engine.inlineSettings && !hasFastOption(options) && fastVariant) {

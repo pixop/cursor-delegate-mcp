@@ -382,15 +382,13 @@ test("the agent's plan updates come back as todos, the newest list winning", asy
   assert.equal(out.plan, undefined);
 });
 
-test("a prompt reply that disagrees on tier or effort warns while keeping verified setup", async () => {
-  const { out } = await delegate({ effort: "high" }, say("done"), {
+test("a prompt reply that disagrees on tier or effort fails closed before a verified result", async () => {
+  const { error, received } = await delegate({ effort: "high" }, say("done"), {
     hasEffort: true,
     promptMeta: { modelId: `${MODEL}[fast=true,reasoning_effort=low]` },
   });
-  assert.equal(out.effectiveFast, false);
-  assert.equal(out.effectiveEffort, "high");
-  assert.ok(out.protocolWarnings?.some((w) => /fast=true/.test(w)));
-  assert.ok(out.protocolWarnings?.some((w) => /reasoning_effort/.test(w) || /verified setup was/.test(w)));
+  assert.equal(error.reason, "serving-mismatch");
+  assert.equal(sent(received, "session/prompt").length, 1);
 });
 
 test("the prompt reply's usage is reported, and its model when it differs from the one asked", async () => {
@@ -426,9 +424,16 @@ test("a resume opened in the workspace written another way proceeds", async () =
   assert.equal(out.result, "done");
 });
 
+test("with no model named, delegation fails when the default is not on offer", async () => {
+  const withoutDefault = { ...SESSION, models: { currentModelId: MODEL, availableModels: [{ modelId: MODEL }, { modelId: "grok-4.6" }] }, configOptions: [modelOption(MODEL), fastOption()] };
+  const { error, received } = await delegate({ model: undefined }, say("done"), { session: withoutDefault });
+  assert.equal(error.reason, "unknown-model");
+  assert.deepEqual(sent(received, "session/prompt"), []);
+});
+
 test("with no model named, the agent's own model runs where the account lacks the default", async () => {
   const withoutDefault = { ...SESSION, models: { currentModelId: MODEL, availableModels: [{ modelId: MODEL }, { modelId: "grok-4.6" }] }, configOptions: [modelOption(MODEL), fastOption()] };
-  const { out, received } = await delegate({ model: undefined }, say("done"), { session: withoutDefault });
+  const { out, received } = await delegate({ model: MODEL }, say("done"), { session: withoutDefault });
   assert.equal(out.result, "done");
   assert.equal(out.effectiveModel, MODEL);
   assert.deepEqual(models(received), [`${MODEL}[fast=false]`]);

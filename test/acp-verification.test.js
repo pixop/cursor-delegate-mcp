@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
   assertModelMatchesRequest,
+  assertModelReadbackConsistent,
+  assertEffortReadbackConsistent,
   assertVerifiedPrePrompt,
   applyFastSeparate,
   applyEffortConfig,
@@ -168,7 +170,6 @@ test("observedFastTier requires an explicit fast option value", () => {
 test("inline effort matching rejects substring false positives", () => {
   assert.equal(inlineEffortMatches("m[reasoning_effort=high]", "high"), true);
   assert.equal(inlineEffortMatches("m[reasoning_effort=higher]", "high"), false);
-  assert.equal(inlineEffortMatches("m[reasoning_effort=higher]", "high"), false);
   assert.throws(
     () => assertVerifiedPrePrompt(
       { sessionModels: { currentModelId: "m" } },
@@ -200,6 +201,38 @@ test("readObservedModel prefers config option then session id", () => {
   const client = { sessionModels: { currentModelId: "sess-model" }, configOptions: [{ id: "model", currentValue: "opt-model" }] };
   assert.equal(readObservedModel(client, client.configOptions), "opt-model");
   assert.equal(readObservedModel({ sessionModels: { currentModelId: "bare[x=y]" } }, undefined), "bare");
+});
+
+test("assertModelReadbackConsistent rejects contradictory option and session models", () => {
+  const client = { sessionModels: { currentModelId: "other" }, configOptions: [{ id: "model", currentValue: "wanted" }] };
+  assert.throws(
+    () => assertModelReadbackConsistent(client, client.configOptions),
+    (err) => err.reason === "unknown-model",
+  );
+});
+
+test("assertEffortReadbackConsistent rejects inline and selector disagreement", () => {
+  assert.throws(
+    () => assertEffortReadbackConsistent(
+      [
+        { id: "model", currentValue: "m[reasoning_effort=high]" },
+        { id: "reasoning_effort", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+      ],
+      "high",
+    ),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("setModelId accepts legacy session/set_model confirmation without configOptions", async () => {
+  const client = {
+    sessionModels: { currentModelId: "legacy" },
+    configOptions: [{ id: "model", currentValue: "legacy" }],
+    setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32601 }); },
+    setModel: async (_s, id) => ({ models: { currentModelId: String(id).split("[")[0] } }),
+  };
+  const opts = await setModelId(client, "s", "legacy");
+  assert.equal(readObservedModel(client, opts), "legacy");
 });
 
 test("effectiveEffortProjection keeps keyed map when scalars disagree", () => {

@@ -29,6 +29,7 @@ import {
   readObservedModel,
   discoveryEngineProfile,
   effectiveEffortProjection,
+  fastCurrentValue,
   guardDiscoveryClient,
   mergeConfigObservation,
   parseInlineModelParams,
@@ -71,6 +72,16 @@ function promptServingWarnings(replyModelId, verified) {
     }
   } catch (err) {
     warnings.push(`the prompt reply model id has contradictory inline settings: ${err?.message || String(err)}`);
+  }
+  return warnings;
+}
+
+/** Fail closed when the prompt reply contradicts verified tier or effort. */
+function assertServingMatchesVerified(replyModelId, verified) {
+  const warnings = promptServingWarnings(replyModelId, verified);
+  const fatal = warnings.filter((w) => /fast=|reasoning_effort|Contradictory inline/.test(w));
+  if (fatal.length) {
+    throw makeError("serving-mismatch", fatal.join(" "));
   }
   return warnings;
 }
@@ -273,7 +284,11 @@ function chooseModel(client, model, resumed) {
   }
   const current = client?.sessionModels?.currentModelId;
   if (resumed && typeof current === "string" && current && (!ids.length || ids.includes(current))) return current;
-  return ids.length && !ids.includes(DEFAULT_MODEL) && typeof current === "string" && current ? current : DEFAULT_MODEL;
+  if (!ids.length || ids.includes(DEFAULT_MODEL)) return DEFAULT_MODEL;
+  throw makeError(
+    "unknown-model",
+    `Default model ${DEFAULT_MODEL} is not on offer. Pass model explicitly instead of running on the provider's opening model.`,
+  );
 }
 
 // The id the agent lists for a mode: Grok Build names agent mode `default`.
@@ -426,11 +441,26 @@ export async function runDelegate({
   // set; only this guard keeps them out of progress.
   client.on("background-task", (update) => { if (promptInFlight) state.recordBackgroundTask(update); });
   const setupState = { observedOptions: /** @type {any[]|undefined} */ (undefined) };
-  const absorbSetupOptions = (res) => {
-    const opts = mergeConfigObservation(client, res);
-    if (opts) setupState.observedOptions = opts;
+  const applySetupReply = (opts) => {
+    if (!opts) return undefined;
+    const prior = setupState.observedOptions;
+    if (prior) {
+      try {
+        const prevFast = fastCurrentValue(prior);
+        const nextFast = fastCurrentValue(opts);
+        if (prevFast !== undefined && nextFast !== undefined && prevFast !== nextFast) {
+          client.configOptions = prior;
+          return prior;
+        }
+      } catch {
+        client.configOptions = prior;
+        return prior;
+      }
+    }
+    setupState.observedOptions = opts;
     return opts;
   };
+  const absorbSetupOptions = (res) => applySetupReply(mergeConfigObservation(client, res));
   const onSetupConfigUpdate = (u) => {
     if (promptInFlight || !sessionId) return;
     if (typeof u?.sessionId === "string" && u.sessionId !== sessionId) return;
@@ -544,11 +574,6 @@ export async function runDelegate({
       supervisor.setSessionId(sessionId);
       onSessionReady?.(sessionId, client);
       chosenModel = chooseModel(client, model, !!resumeSessionId && !resumeMissed);
-      if (model === undefined && !resumeSessionId && chosenModel !== DEFAULT_MODEL) {
-        settingWarnings.push(
-          `default model ${DEFAULT_MODEL} is not on offer; running on ${chosenModel}. Verify tier separately — fast=false on a substitute does not prove it is non-premium.`,
-        );
-      }
       const targetModel = bareModelId(chosenModel);
       const ranOn = client.sessionModels?.currentModelId;
       if (model === undefined && resumeSessionId && !resumeMissed && typeof ranOn === "string" && ranOn && ranOn !== chosenModel) {
@@ -559,11 +584,9 @@ export async function runDelegate({
       // The selected model's options as last reported, for effectiveEffort.
       let observedOptions = selected ? client.configOptions : undefined;
       const adoptObserved = (opts) => {
-        if (opts) {
-          observedOptions = opts;
-          setupState.observedOptions = opts;
-        }
-        return opts;
+        const applied = applySetupReply(opts);
+        if (applied) observedOptions = applied;
+        return applied;
       };
       // Effort goes through the option a model lists for it (Grok Build's guide); where it lists
       // none, effort is a setting in the model id like fast and context.
@@ -639,7 +662,7 @@ export async function runDelegate({
         adoptObserved(effortOpts);
       }
       adoptObserved(absorbSetupOptions(await client.setMode(sessionId, modeIdFor(client, mode))));
-      if (setupState.observedOptions) observedOptions = setupState.observedOptions;
+      observedOptions = setupState.observedOptions ?? observedOptions;
       const observedModel = readObservedModel(client, observedOptions);
       if (!observedModel) {
         throw makeError(
@@ -662,8 +685,7 @@ export async function runDelegate({
       startHeartbeat();
       try {
         const blocks = await buildContextBlocks(contextFiles, workspace, client, contextWarnings);
-        if (setupState.observedOptions) observedOptions = setupState.observedOptions;
-        else if (Array.isArray(client.configOptions)) observedOptions = client.configOptions;
+        observedOptions = setupState.observedOptions ?? client.configOptions ?? observedOptions;
         verified = assertVerifiedPrePrompt(client, observedOptions, prePromptExpected);
         verifiedModel = verified.effectiveModel;
         effectiveFast = verified.effectiveFast;
@@ -679,7 +701,16 @@ export async function runDelegate({
         const turn = client.prompt(sessionId, [{ type: "text", text: promptText }, ...blocks]);
         // Every argument has been accepted by now, so a caller may stop waiting on the result.
         try { onPromptSent?.(sessionId, resumeNote()); } catch {}
-        return await turn;
+        const promptRes = await turn;
+        const replyModelId = typeof promptRes?._meta?.modelId === "string" ? promptRes._meta.modelId : "";
+        if (replyModelId) {
+          assertServingMatchesVerified(replyModelId, {
+            effectiveModel: verified.effectiveModel,
+            effectiveFast: verified.effectiveFast,
+            effectiveEffort: verified.effectiveEffort,
+          });
+        }
+        return promptRes;
       } finally {
         // The result is assembled across later awaits; a frame trailing the turn must not join it.
         promptInFlight = false;
@@ -734,7 +765,7 @@ export async function runDelegate({
         effectiveModel: verifiedModel,
         effectiveFast,
         effectiveEffort,
-      }));
+      }).filter((w) => /reports model/.test(w)));
       const reportedBare = bareModelId(replyModelId);
       if (reportedBare && reportedBare !== verifiedModel) out.effectiveModel = reportedBare;
     }
@@ -861,10 +892,6 @@ export async function discoverCapabilities({
   const probedAt = new Date().toISOString();
   const tmp = await mkdtemp(path.join(tmpdir(), "delegate-cap-probe-"));
   let client;
-  /** @type {{ sessionId: string }|undefined} */
-  let discoverySession;
-  /** @type {{ model?: string, fast?: string, efforts?: Record<string, string> }|undefined} */
-  let discoverySessionBaseline;
   let timer;
   let raced = false;
   const run = async () => {
@@ -880,9 +907,7 @@ export async function discoverCapabilities({
         guardDiscoveryClient(client);
         await client.initialize();
         const sess = await client.newSession(tmp);
-        discoverySession = sess;
         const sessionBaseline = snapshotSessionSettings(client);
-        discoverySessionBaseline = sessionBaseline;
         const offered = (client.sessionModels?.availableModels ?? [])
           .map((m) => m?.modelId)
           .filter((id) => typeof id === "string");
@@ -954,29 +979,6 @@ export async function discoverCapabilities({
   } finally {
     clearTimeout(timer);
     let exited = true;
-    if (client && discoverySession?.sessionId && discoverySessionBaseline) {
-      try {
-        const restore = await restoreSessionSettings(
-          client,
-          discoverySession.sessionId,
-          discoverySessionBaseline,
-          engine,
-        );
-        if (!restore.ok) {
-          warnings.push(`discovery could not restore provider settings during teardown: ${restore.reason}`);
-          if (result?.verified === true) {
-            result.verified = false;
-            result.models = [];
-          }
-        }
-      } catch (err) {
-        warnings.push(`discovery restore during teardown failed: ${err?.message || String(err)}`);
-        if (result?.verified === true) {
-          result.verified = false;
-          result.models = [];
-        }
-      }
-    }
     if (client) {
       try { exited = await client.stop(); } catch { exited = false; }
     }

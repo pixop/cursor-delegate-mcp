@@ -66,6 +66,21 @@ test("discoverCapabilities reports fast tiers independently per model", async ()
   assert.deepEqual(out.perModel["beta-preview-model"].fast, [false, true]);
 });
 
+test("discoverCapabilities still stops the child and removes the workspace on timeout", async () => {
+  const hang = fileURLToPath(new URL("./fixtures/handshake-hang-capabilities.js", import.meta.url));
+  const started = Date.now();
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [hang], options: { shell: false } },
+    }),
+    deadlineMs: 200,
+    handshakeMs: 5000,
+  });
+  assert.equal(out.verified, false);
+  assert.ok(Date.now() - started < 5000);
+});
+
 test("discoverCapabilities returns unverified on timeout", async () => {
   const hang = fileURLToPath(new URL("./fixtures/handshake-hang-capabilities.js", import.meta.url));
   const out = await discoverCapabilities({

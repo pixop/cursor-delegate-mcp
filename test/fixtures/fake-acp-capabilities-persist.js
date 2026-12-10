@@ -5,15 +5,18 @@ const MODELS = ["model-a", "model-b"];
 
 /** @type {Record<string, string>} */
 const savedFast = { "model-a": "true", "model-b": "false" };
+/** @type {Record<string, string>} */
+const savedEffort = { "model-a": "medium", "model-b": "medium" };
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 
 function optionsFor(model) {
   const fast = savedFast[model] ?? "false";
+  const effort = savedEffort[model] ?? "medium";
   return [
     { id: "model", currentValue: model, options: MODELS.map((value) => ({ value })) },
     { id: "fast", currentValue: fast, options: [{ value: "true" }, { value: "false" }] },
-    { id: "reasoning_effort", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "high" }] },
+    { id: "reasoning_effort", category: "thought_level", currentValue: effort, options: [{ value: "medium" }, { value: "high" }] },
   ];
 }
 
@@ -56,14 +59,11 @@ rl.on("line", (line) => {
       return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(currentModel) } });
     }
     if (configId === "reasoning_effort") {
+      savedEffort[currentModel] = String(value);
       return out({
         jsonrpc: "2.0",
         id: m.id,
-        result: {
-          configOptions: optionsFor(currentModel).map((o) => (
-            o.id === "reasoning_effort" ? { ...o, currentValue: String(value) } : o
-          )),
-        },
+        result: { configOptions: optionsFor(currentModel) },
       });
     }
   }

@@ -11,6 +11,7 @@ import { z } from "zod";
 import { AcpClient } from "../src/acp-client.js";
 import { isChildAlive } from "../src/proc.js";
 import { runDelegate as rawRunDelegate, DEFAULT_MODEL } from "../src/delegate.js";
+import { usesInlineModelSettings } from "../src/acp-verification.js";
 import { resolveWorkspacePath } from "../src/checkpoint.js";
 import { delegateOutputShape } from "./output-shapes.js";
 
@@ -18,6 +19,11 @@ import { delegateOutputShape } from "./output-shapes.js";
 // Nothing else checks it: the shape is not declared to hosts, so a field added here but
 // forgotten there would drift undocumented and no other test would notice.
 const strictOutput = z.object(delegateOutputShape).strict();
+function modelDisplay(id, fast = "false") {
+  const bare = String(id).split("[")[0];
+  if (String(id).includes("[")) return String(id);
+  return usesInlineModelSettings() ? `${bare}[fast=${fast}]` : bare;
+}
 const runDelegate = async (opts) => {
   const out = await rawRunDelegate(opts);
   strictOutput.parse(out);
@@ -30,7 +36,7 @@ const runDelegate = async (opts) => {
 function stubClient(sessionId = "sess") {
   const client = new EventEmitter();
   const modelOpts = [
-    { id: "model", currentValue: DEFAULT_MODEL },
+    { id: "model", currentValue: modelDisplay(DEFAULT_MODEL) },
     { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
   ];
   client.sessionModels = { currentModelId: DEFAULT_MODEL };
@@ -43,7 +49,23 @@ function stubClient(sessionId = "sess") {
     return { sessionId };
   };
   client.setModel = async () => ({ configOptions: client.configOptions ?? modelOpts });
-  client.setConfigOption = async () => ({ configOptions: client.configOptions ?? modelOpts });
+  client.setConfigOption = async (_sid, configId, value) => {
+    let opts = client.configOptions ?? modelOpts;
+    if (configId === "model" && typeof value === "string") {
+      const bare = value.split("[")[0];
+      const display = value.includes("[") ? value : modelDisplay(bare);
+      client.sessionModels = { ...(client.sessionModels ?? {}), currentModelId: bare };
+      opts = opts.map((o) => {
+        if (o.id === "model") return { ...o, currentValue: display };
+        if (o.id === "fast" && /fast=false/.test(value)) return { ...o, currentValue: "false" };
+        return o;
+      });
+    } else if (configId === "fast") {
+      opts = opts.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+    }
+    client.configOptions = opts;
+    return { configOptions: opts };
+  };
   client.setMode = async () => ({ configOptions: client.configOptions ?? modelOpts });
   client.prompt = async () => ({ stopReason: "end_turn" });
   client.getTranscript = () => "";
@@ -182,13 +204,19 @@ function promptMetaFactory(meta) {
       return { sessionId: "sess-model" };
     };
     client.setConfigOption = async (_sid, configId, value) => {
-      if (configId === "model" && typeof value === "string" && /fast=false/.test(value)) {
-        client.configOptions = baseOpts.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
+      if (configId === "model" && typeof value === "string") {
+        const display = value.includes("[") ? value : "composer-2.5[fast=false]";
+        client.configOptions = baseOpts.map((o) => {
+          if (o.id === "model") return { ...o, currentValue: display };
+          if (o.id === "fast" && /fast=false/.test(display)) return { ...o, currentValue: "false" };
+          return o;
+        });
       } else if (configId === "fast") {
         client.configOptions = baseOpts.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
       }
       return { configOptions: client.configOptions };
     };
+    client.setModel = async () => ({ configOptions: client.configOptions, models: client.sessionModels });
     client.prompt = async () => {
       client.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { text: "ok" } } });
       return { stopReason: "end_turn", ...(meta === undefined ? {} : { _meta: meta }) };
@@ -216,7 +244,7 @@ test("runDelegate reports the verified model even when it matches the request", 
 
 for (const [label, meta] of [["no _meta", undefined], ["no model", {}], ["a model id that is not a string", { modelId: 7 }], ["an empty model id", { modelId: "" }]]) {
   test(`runDelegate keeps the verified model when the prompt reply carries ${label}`, async () => {
-    const out = await runDelegate({ spec: "task", workspace: process.cwd(), clientFactory: promptMetaFactory(meta) });
+    const out = await runDelegate({ spec: "task", model: "composer-2.5", workspace: process.cwd(), clientFactory: promptMetaFactory(meta) });
     assert.equal(out.effectiveModel, "composer-2.5");
     assert.equal(out.usage, undefined);
   });
@@ -224,7 +252,7 @@ for (const [label, meta] of [["no _meta", undefined], ["no model", {}], ["a mode
 
 test("runDelegate reports the numeric token counts of the prompt reply and nothing else from it", async () => {
   const out = await runDelegate({
-    spec: "task", workspace: process.cwd(),
+    spec: "task", model: "composer-2.5", workspace: process.cwd(),
     clientFactory: promptMetaFactory({ usage: { inputTokens: 120, outputTokens: "9", totalTokens: 129, modelCalls: 3, cachedReadTokens: null } }),
   });
   assert.deepEqual(out.usage, { inputTokens: 120, totalTokens: 129 });
@@ -232,7 +260,7 @@ test("runDelegate reports the numeric token counts of the prompt reply and nothi
 
 test("runDelegate omits usage when the prompt reply's usage holds no number", async () => {
   const out = await runDelegate({
-    spec: "task", workspace: process.cwd(),
+    spec: "task", model: "composer-2.5", workspace: process.cwd(),
     clientFactory: promptMetaFactory({ usage: { inputTokens: "many", modelUsage: {} } }),
   });
   assert.equal(out.usage, undefined);
@@ -259,9 +287,9 @@ test("runDelegate omits filesReportedByEditTools in plan mode when no diff event
 function openedOnFactory(sessionId, currentModelId, availableIds, onSetModel, noModelOption = false) {
   return () => {
     const client = stubClient(sessionId);
-    const baseOpts = (model) => [
-      { id: "model", currentValue: model, options: availableIds.map((id) => ({ value: id })) },
-      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    const baseOpts = (model, fast = "false") => [
+      { id: "model", currentValue: modelDisplay(model, fast), options: availableIds.map((id) => ({ value: id })) },
+      { id: "fast", currentValue: fast, options: [{ value: "true" }, { value: "false" }] },
     ];
     client.newSession = async () => {
       client.sessionModels = { currentModelId, availableModels: availableIds.map((modelId) => ({ modelId })) };
@@ -273,12 +301,15 @@ function openedOnFactory(sessionId, currentModelId, availableIds, onSetModel, no
       if (configId === "model") {
         onSetModel(value);
         const bare = String(value).split("[")[0];
+        const display = value.includes("[") ? String(value) : modelDisplay(bare);
         client.sessionModels = { currentModelId: bare, availableModels: availableIds.map((modelId) => ({ modelId })) };
-        client.configOptions = baseOpts(bare);
+        client.configOptions = baseOpts(bare).map((o) => (o.id === "model" ? { ...o, currentValue: display } : o));
       }
       if (configId === "fast") {
-        client.configOptions = baseOpts(client.sessionModels?.currentModelId || currentModelId).map((o) => (
-          o.id === "fast" ? { ...o, currentValue: String(value) } : o
+        const bare = client.sessionModels?.currentModelId || currentModelId;
+        const fast = String(value);
+        client.configOptions = baseOpts(bare, fast).map((o) => (
+          o.id === "fast" ? { ...o, currentValue: fast } : o
         ));
       }
       return { configOptions: client.configOptions };
@@ -455,7 +486,8 @@ function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model 
       onSet?.(configId, value);
       if (configId === "model" && typeof value === "string") {
         const bare = value.split("[")[0];
-        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: bare } : o));
+        const display = value.includes("[") ? value : modelDisplay(bare);
+        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: display } : o));
         if (/fast=false/.test(value)) {
           current = current.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
         }
@@ -631,11 +663,12 @@ function effortReportFactory({ openedOn, opensWith, options, bare = [], refuse =
       onSet?.(configId, value);
       if (configId === "model" && typeof value === "string") {
         const bareModel = value.split("[")[0];
+        const display = value.includes("[") ? value : modelDisplay(bareModel);
         client.sessionModels = { ...(client.sessionModels || {}), currentModelId: bareModel };
         if (/fast=false/.test(value)) {
           current = current.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
         }
-        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: bareModel } : o));
+        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: display } : o));
       } else {
         current = current.map((o) => (o.id === configId ? { ...o, currentValue: String(value) } : o));
       }
@@ -2189,7 +2222,7 @@ function modelListFactory(availableModels) {
         client.sessionModels = { currentModelId: DEFAULT_MODEL };
       }
       client.configOptions = [
-        { id: "model", currentValue: DEFAULT_MODEL },
+        { id: "model", currentValue: modelDisplay(DEFAULT_MODEL) },
         { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
       ];
       return { sessionId: "sess-models" };
@@ -2197,9 +2230,10 @@ function modelListFactory(availableModels) {
     client.setConfigOption = async (_sid, configId, value) => {
       if (configId === "model" && typeof value === "string") {
         const bare = value.split("[")[0];
+        const display = value.includes("[") ? value : modelDisplay(bare);
         client.sessionModels = { ...client.sessionModels, currentModelId: bare };
         client.configOptions = client.configOptions.map((o) => (
-          o.id === "model" ? { ...o, currentValue: bare }
+          o.id === "model" ? { ...o, currentValue: display }
             : o.id === "fast" && /fast=false/.test(value) ? { ...o, currentValue: "false" }
               : o
         ));
@@ -2529,6 +2563,54 @@ test("a cancel before the prompt ends the delegation without waiting on the setu
 });
 
 // The stub sends a frame as runDelegate reads the image attachment, before the prompt goes out.
+test("runDelegate rejects a stale setup reply that overwrites a newer fast-tier notification", async () => {
+  let prompted = false;
+  await assert.rejects(
+    () => runDelegate({
+      spec: "task", model: "composer-2.5", workspace: process.cwd(),
+      clientFactory: () => {
+        const client = stubClient("sess-stale-mode");
+        client.newSession = async () => {
+          client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+          client.configOptions = [
+            { id: "model", currentValue: modelDisplay("composer-2.5") },
+            { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+          ];
+          return { sessionId: "sess-stale-mode" };
+        };
+        let modeCalls = 0;
+        client.setMode = async () => {
+          modeCalls++;
+          if (modeCalls === 1) {
+            client.emit("update", {
+              sessionId: "sess-stale-mode",
+              update: {
+                sessionUpdate: "config_option_update",
+                options: [
+                  { id: "model", currentValue: modelDisplay("composer-2.5", "true") },
+                  { id: "fast", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+                ],
+              },
+            });
+            return { configOptions: [
+              { id: "model", currentValue: modelDisplay("composer-2.5") },
+              { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+            ] };
+          }
+          return {};
+        };
+        client.prompt = async () => {
+          prompted = true;
+          return { stopReason: "end_turn" };
+        };
+        return client;
+      },
+    }),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+  assert.equal(prompted, false);
+});
+
 test("runDelegate fails closed when fast tier changes during attachment preparation", async () => {
   const image = path.join(tmpdir(), `cdm-fast-sneak-${process.pid}-${Date.now()}.png`);
   writeFileSync(image, Buffer.alloc(64));
@@ -2776,7 +2858,7 @@ test("runDelegate rejects refused fast tier before prompting", async () => {
   const factory = () => {
     const client = stubClient("sess-fast-refused");
     const baseOpts = [
-      { id: "model", currentValue: "composer-2.5" },
+      { id: "model", currentValue: modelDisplay("composer-2.5") },
       { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
     ];
     client.newSession = async () => {
@@ -2788,6 +2870,12 @@ test("runDelegate rejects refused fast tier before prompting", async () => {
       if (configId === "model" && /fast=true/.test(String(value))) {
         throw rpcError(-32602, "Invalid params: setting 'fast' has no value 'true'");
       }
+      if (configId === "model" && typeof value === "string") {
+        const bare = value.split("[")[0];
+        const display = value.includes("[") ? value : modelDisplay(bare);
+        client.configOptions = baseOpts.map((o) => (o.id === "model" ? { ...o, currentValue: display } : o));
+        return { configOptions: client.configOptions };
+      }
       return { configOptions: baseOpts };
     };
     client.prompt = async () => {
@@ -2796,7 +2884,7 @@ test("runDelegate rejects refused fast tier before prompting", async () => {
     return client;
   };
   await assert.rejects(
-    () => runDelegate({ spec: "task", fast: true, workspace: process.cwd(), clientFactory: factory }),
+    () => runDelegate({ spec: "task", model: "composer-2.5", fast: true, workspace: process.cwd(), clientFactory: factory }),
     (err) => err.reason === "invalid-fast-tier",
   );
 });
