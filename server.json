@@ -1,33 +1,33 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.andreilungeanu/cursor-delegate-mcp",
-  "title": "Cursor Delegate",
-  "description": "Bridge AI coding hosts to cursor-agent over the Agent Client Protocol.",
-      "version": "2.6.0",
-  "websiteUrl": "https://github.com/andreilungeanu/cursor-delegate-mcp",
+  "name": "io.github.andreilungeanu/grok-delegate-mcp",
+  "title": "Grok Delegate",
+  "description": "Bring the Grok Build CLI into your agent's council for second opinions, plans and edits.",
+  "version": "4.1.0",
+  "websiteUrl": "https://github.com/andreilungeanu/grok-delegate-mcp",
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/andreilungeanu/cursor-delegate-mcp/v2.6.0/assets/logo-light.png",
+      "src": "https://raw.githubusercontent.com/andreilungeanu/grok-delegate-mcp/v4.1.0/assets/logo-light.png",
       "mimeType": "image/png",
       "sizes": ["1024x1024"],
       "theme": "light"
     },
     {
-      "src": "https://raw.githubusercontent.com/andreilungeanu/cursor-delegate-mcp/v2.6.0/assets/logo-dark.png",
+      "src": "https://raw.githubusercontent.com/andreilungeanu/grok-delegate-mcp/v4.1.0/assets/logo-dark.png",
       "mimeType": "image/png",
       "sizes": ["1024x1024"],
       "theme": "dark"
     }
   ],
   "repository": {
-    "url": "https://github.com/andreilungeanu/cursor-delegate-mcp",
+    "url": "https://github.com/andreilungeanu/grok-delegate-mcp",
     "source": "github"
   },
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "cursor-delegate-mcp",
-  "version": "2.6.0",
+      "identifier": "grok-delegate-mcp",
+      "version": "4.1.0",
       "transport": {
         "type": "stdio"
       }

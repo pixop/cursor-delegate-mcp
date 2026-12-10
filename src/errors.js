@@ -1,20 +1,24 @@
 /**
- * Every failure this bridge raises carries a `reason`, which is what lets a caller tell
- * "fix your arguments" from "retry" without parsing prose. Errors that came off the wire also
- * carry the agent's JSON-RPC `code`. One shape, one constructor, so the tag is never forgotten
- * and the type checker has something to check against.
+ * Every failure carries a `reason`, so a caller can tell "fix your arguments" from "retry"
+ * without parsing prose. Errors off the wire also carry the agent's JSON-RPC `code`, and its own
+ * error name (`error.data.code`) as `dataCode` when it sent one. A note goes on a new error with
+ * the old one as its `cause`: a caught error may be frozen or a primitive.
  *
- * @typedef {Error & { reason?: string, code?: number }} DelegateError
+ * @typedef {Error & { reason?: string, code?: number, method?: string, dataCode?: string }} DelegateError
  */
 
 /**
- * @param {string} reason
+ * @param {string | undefined} reason
  * @param {string} message
- * @returns {DelegateError}
+ * @param {{ code?: number, method?: string, dataCode?: unknown, cause?: unknown }} [extra]
+ * @returns {Readonly<DelegateError>}
  */
-export function makeError(reason, message) {
+export function makeError(reason, message, { code, method, dataCode, cause } = {}) {
   /** @type {DelegateError} */
-  const err = new Error(message);
-  err.reason = reason;
+  const err = new Error(message, cause === undefined ? undefined : { cause });
+  if (reason !== undefined) err.reason = reason;
+  if (code !== undefined) err.code = code;
+  if (method !== undefined) err.method = method;
+  if (typeof dataCode === "string") err.dataCode = dataCode;
   return err;
 }
