@@ -23,14 +23,18 @@ function tempRoot() {
   return mkdtempSync(join(tmpdir(), "pixop-ckpt-"));
 }
 
-test("writeCheckpointAtomic uses mode 0700 dir and 0600 file", () => {
+test("writeCheckpointAtomic writes valid JSON and uses private POSIX modes where supported", () => {
   const root = tempRoot();
   const ws = resolveWorkspacePath(process.cwd());
   const filePath = checkpointPathForWorkspace(root, ws);
   writeCheckpointAtomic(filePath, { schemaVersion: 1, jobStatus: "idle" });
   const dir = join(root, workspaceKey(ws));
-  assert.equal((statSync(dir).mode & 0o777), 0o700);
-  assert.equal((statSync(filePath).mode & 0o777), 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(filePath, "utf8")), { schemaVersion: 1, jobStatus: "idle" });
+  // Windows uses inherited filesystem ACLs rather than POSIX permission bits.
+  if (process.platform !== "win32") {
+    assert.equal((statSync(dir).mode & 0o777), 0o700);
+    assert.equal((statSync(filePath).mode & 0o777), 0o600);
+  }
   rmSync(root, { recursive: true, force: true });
 });
 

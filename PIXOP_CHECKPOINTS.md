@@ -8,7 +8,7 @@ Private fork feature for **cursor-delegate-mcp** on the Pixop deep-learning host
 |------|----------|
 | Root | `$XDG_STATE_HOME/pixop-cursor-delegate/checkpoints/` (default `~/.local/state/...`) |
 | Per workspace | `<root>/<sha256(realpath(workspace))>/checkpoint.json` |
-| Permissions | directory `0700`, file `0600` |
+| Permissions | POSIX: directory `0700`, file `0600`; Windows: inherited filesystem ACLs (use a private user state directory) |
 | Writes | atomic (temp file + rename) |
 
 **Not stored:** full task `spec`, private thoughts, environment variables, raw `git diff`, or credentials. Checkpoints may still contain branch/head, short `git status`, and capped `git diff --stat`.
@@ -47,7 +47,7 @@ After **MCP restart**, any checkpoint still marked `running` is rewritten to **`
 
 - Checkpoints live only under the deploying user's XDG state; back up or wipe that tree when decommissioning a host.
 - No git-tracked checkpoint files; nothing to add to `.gitignore` in project repos.
-- Deploy updated `cursor-delegate-mcp` on the feature branch, restart **`pixop-cursor-tunnel.service`** only after review (not part of routine dev).
+- Deploy updated `cursor-delegate-mcp` from validated `main`, restart **`pixop-cursor-tunnel.service`** only after review (not part of routine dev).
 - Re-register MCP tools in ChatGPT after deployment so `checkpoint_read` / `checkpoint_note` appear in tool discovery.
 
 ## Limits (V1)
