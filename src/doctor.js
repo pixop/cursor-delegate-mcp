@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { AcpClient } from "./acp-client.js";
 import { resolveAcpSpawn } from "./spawn.js";
 import { DETACHED, treeKill } from "./proc.js";
+import { resolveWorkspacePath } from "./checkpoint.js";
 import { readPackageVersion } from "./version.js";
 import { describeOptions } from "./model-options.js";
 
@@ -83,8 +84,8 @@ export function probeAgentVersion(spawnSpec, timeoutMs = VERSION_PROBE_TIMEOUT_M
 }
 
 async function runDeepHandshake({ spawnSpec, clientFactory, workspace, timeoutMs }) {
-  const client = clientFactory({ spawnSpec });
-  const workspaceDir = workspace || process.cwd();
+  const workspaceDir = workspace ? resolveWorkspacePath(workspace) : process.cwd();
+  const client = clientFactory({ spawnSpec, workspace: workspaceDir });
   let timer;
   try {
     const details = {};

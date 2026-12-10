@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import process from "node:process";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,12 +29,94 @@ async function until(predicate, timeoutMs, message) {
   }
 }
 
+function spawnCwdProbe(workspace) {
+  const outFile = join(tmpdir(), `cdm-spawn-cwd-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+  return {
+    outFile,
+    spec: {
+      command: process.execPath,
+      args: [
+        "-e",
+        "require('node:fs').writeFileSync(process.argv[1], process.cwd());",
+        outFile,
+      ],
+      options: { shell: false },
+    },
+    workspace,
+  };
+}
+
+function canonicalCwd(path) {
+  return realpathSync(path.trim());
+}
+
+async function readSpawnCwd(probe, client) {
+  try {
+    await client.start();
+    await until(() => existsSync(probe.outFile), 5000, "probe child never wrote cwd before stop()");
+  } finally {
+    await client.stop();
+  }
+  const cwd = readFileSync(probe.outFile, "utf8");
+  rmSync(probe.outFile, { force: true });
+  return cwd;
+}
+
+function rmDir(dir) {
+  rmSync(dir, { recursive: true, force: true });
+}
+
 function fakeSpawn() {
   // fileURLToPath (not .pathname) is required on Windows: pathname yields a
   // leading-slash form ("/D:/...") that node.exe mis-resolves as a relative
   // path, double-prefixing the drive letter when spawned.
   return { command: process.execPath, args: [fileURLToPath(new URL("./fixtures/fake-acp.js", import.meta.url))], options: { shell: false } };
 }
+
+test("start() sets the child spawn cwd to workspace when provided", async (t) => {
+  const ws = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-"));
+  t.after(() => rmDir(ws));
+  const probe = spawnCwdProbe(ws);
+  const client = new AcpClient({ workspace: probe.workspace, spawnSpec: probe.spec });
+  assert.equal(canonicalCwd(await readSpawnCwd(probe, client)), realpathSync(ws));
+});
+
+test("start() uses distinct spawn cwd for distinct workspaces", async (t) => {
+  const a = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-a-"));
+  const b = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-b-"));
+  t.after(() => { rmDir(a); rmDir(b); });
+  for (const ws of [a, b]) {
+    const probe = spawnCwdProbe(ws);
+    const client = new AcpClient({ workspace: probe.workspace, spawnSpec: probe.spec });
+    assert.equal(canonicalCwd(await readSpawnCwd(probe, client)), realpathSync(ws));
+  }
+});
+
+test("start() uses distinct spawn cwd for concurrent workspaces", async (t) => {
+  const a = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-a-"));
+  const b = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-b-"));
+  t.after(() => { rmDir(a); rmDir(b); });
+  const probeA = spawnCwdProbe(a);
+  const probeB = spawnCwdProbe(b);
+  const clientA = new AcpClient({ workspace: a, spawnSpec: probeA.spec });
+  const clientB = new AcpClient({ workspace: b, spawnSpec: probeB.spec });
+  const [cwdA, cwdB] = await Promise.all([
+    readSpawnCwd(probeA, clientA),
+    readSpawnCwd(probeB, clientB),
+  ]);
+  assert.equal(canonicalCwd(cwdA), realpathSync(a));
+  assert.equal(canonicalCwd(cwdB), realpathSync(b));
+});
+
+test("start() lets workspace override options.cwd while keeping other spawnSpec options", async (t) => {
+  const ws = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-"));
+  const other = mkdtempSync(join(tmpdir(), "cdm-acp-cwd-other-"));
+  t.after(() => { rmDir(ws); rmDir(other); });
+  const probe = spawnCwdProbe(ws);
+  probe.spec.options = { shell: false, cwd: other };
+  const client = new AcpClient({ workspace: ws, spawnSpec: probe.spec });
+  assert.equal(canonicalCwd(await readSpawnCwd(probe, client)), realpathSync(ws));
+});
 
 test("client initializes, opens a session, prompts and emits updates", async () => {
   const updates = [];

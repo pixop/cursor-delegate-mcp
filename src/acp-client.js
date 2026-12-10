@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { createRequestRouter } from "./request-router.js";
-import { resolveAcpSpawn } from "./spawn.js";
+import { commandForWorkspaceSpawn, resolveAcpSpawn } from "./spawn.js";
 import { DETACHED, isChildAlive, treeKill } from "./proc.js";
 import { VERSION } from "./version.js";
 import { makeError } from "./errors.js";
@@ -17,14 +17,16 @@ export class AcpClient extends EventEmitter {
   /**
    * @param {{
    *   spawnSpec?: { command: string, args: string[], options?: object },
+   *   workspace?: string,
    *   mode?: string,
    *   onCreatePlan?: (body: any) => void,
    *   onTodos?: (body: any) => void,
    * }} [opts]
    */
-  constructor({ spawnSpec, mode, onCreatePlan, onTodos } = {}) {
+  constructor({ spawnSpec, workspace, mode, onCreatePlan, onTodos } = {}) {
     super();
     this.spawnSpec = spawnSpec || resolveAcpSpawn();
+    this.workspace = workspace;
     this.mode = mode;
     this.onCreatePlan = onCreatePlan;
     this.onTodos = onTodos;
@@ -51,7 +53,18 @@ export class AcpClient extends EventEmitter {
     this._stderrLength = 0;
     const stderrDecoder = new StringDecoder("utf8");
     this._exitEmitted = false;
-    this.child = spawn(command, args, { ...options, detached: DETACHED, stdio: ["pipe", "pipe", "pipe"] });
+    // Custom agents are discovered at ACP process startup cwd, not session/new cwd — launch here.
+    const spawnOptions = { ...options, detached: DETACHED, stdio: ["pipe", "pipe", "pipe"] };
+    let spawnCommand = command;
+    try {
+      if (this.workspace) {
+        spawnOptions.cwd = this.workspace;
+        spawnCommand = commandForWorkspaceSpawn(command, options);
+      }
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    this.child = spawn(spawnCommand, args, spawnOptions);
     this.child.stderr.on("data", (chunk) => {
       const text = stderrDecoder.write(chunk);
       if (text) {

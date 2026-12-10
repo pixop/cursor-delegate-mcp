@@ -7,6 +7,7 @@ import { statSync, realpathSync } from "node:fs";
 // run before the spawn.
 import { readFile } from "node:fs/promises";
 import { AcpClient } from "./acp-client.js";
+import { resolveWorkspacePath } from "./checkpoint.js";
 import { SessionSupervisor } from "./session-supervisor.js";
 import { normalizeAgentReportedFiles } from "./agent-reported-files.js";
 import { makeTurnState } from "./turn-state.js";
@@ -287,6 +288,7 @@ export async function runDelegate({
   }
   // Before the spawn: validating later costs a process, a handshake and a billed turn.
   assertWorkspace(workspace);
+  const workspaceDir = resolveWorkspacePath(workspace);
   assertSpec(spec);
   const promptText = spec;
   const capMs = hardCapMs ?? timeoutMs ?? envMs("CURSOR_DELEGATE_HARD_CAP_MS", 3600000);
@@ -355,7 +357,7 @@ export async function runDelegate({
   };
 
   const make = clientFactory || ((opts) => new AcpClient(opts));
-  const client = make({ mode, onCreatePlan: state.recordCreatePlan, onTodos: state.recordTodos });
+  const client = make({ mode, onCreatePlan: state.recordCreatePlan, onTodos: state.recordTodos, workspace: workspaceDir });
   // Handed over before the spawn, because from client.start() there is an agent process and the
   // caller needs something that can stop it. onSessionReady is roughly 3.4s later — a host going
   // away inside that window used to exit with the agent already running and nothing holding it.
@@ -464,7 +466,7 @@ export async function runDelegate({
     const res = await supervisor.supervise(async () => {
       await client.start();
       await client.initialize();
-      const sess = await openSession(client, resumeSessionId, workspace);
+      const sess = await openSession(client, resumeSessionId, workspaceDir);
       sessionId = sess.sessionId;
       resumeError = sess.resumeError;
       supervisor.setSessionId(sessionId);

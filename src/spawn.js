@@ -1,4 +1,7 @@
+import path from "node:path";
 import process from "node:process";
+import { spawnSync } from "node:child_process";
+import { makeError } from "./errors.js";
 
 export function splitArgs(raw) {
   const args = [];
@@ -32,4 +35,72 @@ export function resolveAcpSpawn() {
     : ["acp"];
   const win32 = process.platform === "win32";
   return { command, args, options: { shell: win32, ...(win32 ? { env: agentEnv() } : {}) } };
+}
+
+function stripOuterQuotes(command) {
+  return String(command || "").replace(/^["']|["']$/g, "");
+}
+
+function outerQuoted(command) {
+  const s = String(command || "");
+  return (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"));
+}
+
+function bareLauncherName(command) {
+  const trimmed = stripOuterQuotes(command);
+  if (!trimmed || /[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function defaultWhere(name, cwd, env) {
+  return spawnSync("where.exe", [name], {
+    encoding: "utf8",
+    shell: false,
+    cwd,
+    env,
+    windowsHide: true,
+  });
+}
+
+// cmd.exe quoting for shell:true spawn (validated in unit tests via injectable probes; not
+// exercised on real Windows in CI).
+function quoteForCmdIfNeeded(commandPath) {
+  const inner = stripOuterQuotes(commandPath);
+  if (!/\s/.test(inner)) return inner;
+  return `"${inner.replace(/"/g, '""')}"`;
+}
+
+// With shell:true, cmd.exe resolves a bare launcher name against the spawn cwd before PATH.
+// Workspace cwd is required for custom-agent discovery, so resolve PATH from the bridge cwd.
+// Optional hooks (platform/cwd/where) exist for deterministic unit tests only.
+export function commandForWorkspaceSpawn(command, options, hooks) {
+  const platform = hooks?.platform ?? process.platform;
+  if (platform !== "win32") return command;
+
+  const shell = options?.shell === true;
+  const bridgeCwd = hooks?.cwd ?? process.cwd();
+  const env = options?.env ?? process.env;
+  const runWhere = hooks?.where ?? defaultWhere;
+
+  const name = bareLauncherName(command);
+  if (name) {
+    if (!shell) return command;
+    const probe = runWhere(name, bridgeCwd, env);
+    const line = probe.stdout?.trim().split(/\r?\n/).find(Boolean);
+    if (probe.status !== 0 || !line) {
+      throw makeError(
+        "agent-not-found",
+        `Agent launcher ${JSON.stringify(name)} not found on PATH (looked up from bridge cwd ${JSON.stringify(bridgeCwd)}). Install Cursor CLI and run 'cursor-agent login'.`
+      );
+    }
+    return quoteForCmdIfNeeded(line);
+  }
+
+  const trimmed = stripOuterQuotes(command);
+  if (!trimmed) return command;
+  const win32Abs = path.win32.isAbsolute(trimmed);
+  if (outerQuoted(command) && win32Abs) return command;
+  const resolved = win32Abs ? trimmed : path.win32.resolve(bridgeCwd, trimmed);
+  if (!shell) return resolved;
+  return quoteForCmdIfNeeded(resolved);
 }

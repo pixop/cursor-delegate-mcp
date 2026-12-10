@@ -4,6 +4,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { runDoctor as rawRunDoctor } from "../src/doctor.js";
+import { resolveWorkspacePath } from "../src/checkpoint.js";
 import { doctorOutputShape, doctorAgentShape, doctorHandshakeShape } from "../src/server.js";
 import { VERSION } from "../src/version.js";
 
@@ -151,8 +152,9 @@ test("runDoctor deep:false does not run handshake", async () => {
 
 test("runDoctor deep:true runs handshake via clientFactory", async () => {
   const calls = [];
-  const clientFactory = ({ spawnSpec }) => {
+  const clientFactory = ({ spawnSpec, workspace }) => {
     calls.push("factory");
+    calls.push("workspace", workspace);
     return {
       start: async () => { calls.push("start"); },
       initialize: async () => { calls.push("initialize"); },
@@ -180,6 +182,7 @@ test("runDoctor deep:true runs handshake via clientFactory", async () => {
   assert.ok(calls.includes("initialize"));
   assert.ok(calls.includes("newSession"));
   assert.ok(calls.includes("stop"));
+  assert.ok(calls.includes(resolveWorkspacePath(process.cwd())));
 });
 
 // The test above leaves configOptions unset, so it only ever proves the empty case. This drives
