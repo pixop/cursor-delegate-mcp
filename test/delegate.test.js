@@ -42,9 +42,9 @@ function stubClient(sessionId = "sess") {
     client.configOptions = modelOpts;
     return { sessionId };
   };
-  client.setModel = async () => {};
-  client.setConfigOption = async () => {};
-  client.setMode = async () => {};
+  client.setModel = async () => ({ configOptions: client.configOptions ?? modelOpts });
+  client.setConfigOption = async () => ({ configOptions: client.configOptions ?? modelOpts });
+  client.setMode = async () => ({ configOptions: client.configOptions ?? modelOpts });
   client.prompt = async () => ({ stopReason: "end_turn" });
   client.getTranscript = () => "";
   client.stop = () => {};
@@ -288,7 +288,9 @@ function openedOnFactory(sessionId, currentModelId, availableIds, onSetModel, no
       const bare = String(modelId).split("[")[0];
       client.sessionModels = { currentModelId: bare, availableModels: availableIds.map((modelId) => ({ modelId })) };
       client.configOptions = baseOpts(bare);
+      return { configOptions: client.configOptions, models: client.sessionModels };
     };
+    client.setMode = async () => ({ configOptions: client.configOptions });
     return client;
   };
 }
@@ -380,17 +382,17 @@ const GPT_OPTIONS = [
   { id: "model", currentValue: "gpt-5.4" },
   { id: "reasoning", options: vals("none", "low", "medium", "high", "extra-high") },
   { id: "context", options: vals("272k", "1m") },
-  { id: "fast", options: vals("true", "false") },
+  { id: "fast", currentValue: "false", options: vals("true", "false") },
 ];
 const GROK_OPTIONS = [
   { id: "model", currentValue: "grok-4.5" },
   { id: "effort", options: vals("low", "medium", "high") },
-  { id: "fast", options: vals("true", "false") },
+  { id: "fast", currentValue: "false", options: vals("true", "false") },
 ];
 const GROK_46_OPTIONS = [
   { id: "model", currentValue: "grok-4.6" },
   { id: "effort", options: vals("low", "medium", "high", "xhigh") },
-  { id: "fast", options: vals("true", "false") },
+  { id: "fast", currentValue: "false", options: vals("true", "false") },
 ];
 // Claude declares both at once: a boolean toggle and a level.
 const CLAUDE_OPTIONS = [
@@ -410,7 +412,7 @@ const GROK_47_OPTIONS = [
     id: "reasoning_effort", name: "Effort", category: "thought_level", currentValue: "high",
     options: vals("low", "medium", "high", "xhigh"),
   },
-  { id: "fast", options: vals("true", "false") },
+  { id: "fast", currentValue: "false", options: vals("true", "false") },
 ];
 
 function cloneOptions(options) {
@@ -420,18 +422,30 @@ function cloneOptions(options) {
   }));
 }
 
+function ensureFastReadback(options) {
+  const o = cloneOptions(options);
+  let fast = o.find((opt) => opt.id === "fast");
+  if (!fast) {
+    fast = { id: "fast", currentValue: "false", options: vals("true", "false") };
+    o.push(fast);
+  } else if (fast.currentValue === undefined) {
+    fast.currentValue = "false";
+  }
+  return o;
+}
+
 function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model config option", invalid = [], options = GPT_OPTIONS, noOptions = false, opensWith, opensOn }) {
   return () => {
     const client = stubClient("sess-cfg");
-    let current = cloneOptions(options);
+    let current = ensureFastReadback(options);
     if (opensWith) {
       client.newSession = async () => {
         const modelOpt = opensWith.find((o) => o.id === "model");
         const bare = opensOn
           ?? (typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.split("[")[0] : DEFAULT_MODEL);
         client.sessionModels = { currentModelId: bare, availableModels: [{ modelId: bare }] };
-        client.configOptions = cloneOptions(opensWith);
-        current = cloneOptions(opensWith);
+        client.configOptions = ensureFastReadback(opensWith);
+        current = ensureFastReadback(opensWith);
         return { sessionId: "sess-cfg" };
       };
     }
@@ -452,6 +466,8 @@ function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model 
       client.configOptions = current;
       return noOptions ? undefined : { configOptions: current };
     };
+    client.setMode = async () => ({ configOptions: client.configOptions ?? current });
+    client.setModel = async () => ({ configOptions: client.configOptions ?? current, models: client.sessionModels });
     client.prompt = async () => {
       onPrompt?.();
       return { stopReason: "end_turn" };
@@ -603,11 +619,11 @@ test("runDelegate sends exact boolean effort to a boolean-only thinking option",
 function effortReportFactory({ openedOn, opensWith, options, bare = [], refuse = [], onSet }) {
   return () => {
     const client = stubClient("sess-eff");
-    let current = cloneOptions(options);
+    let current = ensureFastReadback(options);
     client.newSession = async () => {
       // No model list: validation is not under test, and an empty list skips it.
       client.sessionModels = { currentModelId: openedOn, availableModels: [] };
-      client.configOptions = cloneOptions(opensWith);
+      client.configOptions = ensureFastReadback(opensWith);
       return { sessionId: "sess-eff" };
     };
     client.setConfigOption = async (_sid, configId, value) => {
@@ -624,8 +640,11 @@ function effortReportFactory({ openedOn, opensWith, options, bare = [], refuse =
         current = current.map((o) => (o.id === configId ? { ...o, currentValue: String(value) } : o));
       }
       client.configOptions = current;
+      client.configOptions = current;
       return bare.includes(configId) ? {} : { configOptions: current };
     };
+    client.setMode = async () => ({ configOptions: client.configOptions ?? current });
+    client.setModel = async () => ({ configOptions: client.configOptions ?? current, models: client.sessionModels });
     return client;
   };
 }
@@ -704,6 +723,7 @@ test("runDelegate reports every recognized effort option with a string value", a
     { id: "effort", currentValue: "high", options: vals("low", "medium", "high") },
     { id: "reasoning", currentValue: 3, options: vals("low") },
     { id: "context", currentValue: "200k", options: vals("200k") },
+    { id: "fast", currentValue: "false", options: vals("true", "false") },
   ];
   const out = await runDelegate({
     spec: "task", model: "claude-sonnet-5", workspace: process.cwd(),

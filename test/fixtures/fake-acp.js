@@ -9,6 +9,26 @@ let pendingPrompt = null;
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 
+function optionsFor(model, fast = "false") {
+  return [
+    { id: "model", currentValue: model, options: [{ value: model }] },
+    { id: "fast", currentValue: fast, options: [{ value: "true" }, { value: "false" }] },
+  ];
+}
+
+function applyModelValue(raw) {
+  const bare = String(raw).split("[")[0];
+  let fast = "false";
+  const bracket = /\[([^\]]+)\]/.exec(String(raw))?.[1] ?? "";
+  for (const pair of bracket.split(",").filter(Boolean)) {
+    const [name, val] = pair.split("=");
+    if (name === "fast" && (val === "true" || val === "false")) fast = val;
+    else if (name && name !== "fast") return { error: `model '${bare}' has no setting '${name}'` };
+  }
+  currentModel = bare;
+  return { model: bare, fast };
+}
+
 function finishAgentPrompt(m) {
   const sid = m.params?.sessionId || "sess-1";
   out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
@@ -64,9 +84,7 @@ rl.on("line", (line) => {
     const param = !!m.params?.clientCapabilities?._meta?.parameterizedModelPicker;
     return out({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, _meta: { parameterizedModelPicker: param } } });
   }
-  if (m.method === "session/new") return out({ jsonrpc: "2.0", id: m.id, result: { sessionId: "sess-1", models: { currentModelId: "composer-2.5" }, configOptions: [
-    { id: "model", currentValue: "composer-2.5", options: [{ value: "composer-2.5" }] },
-  ] } });
+  if (m.method === "session/new") return out({ jsonrpc: "2.0", id: m.id, result: { sessionId: "sess-1", models: { currentModelId: "composer-2.5" }, configOptions: optionsFor("composer-2.5") } });
   if (m.method === "session/load") {
     const sessionId = m.params?.sessionId;
     if (!sessionId || sessionId === "unknown") {
@@ -76,29 +94,34 @@ rl.on("line", (line) => {
     return out({ jsonrpc: "2.0", id: m.id, result: {
       modes: [{ id: "agent" }, { id: "plan" }, { id: "ask" }],
       models: { currentModelId: "composer-2.5" },
-      configOptions: [
-        { id: "model", currentValue: "composer-2.5", options: [{ value: "composer-2.5" }] },
-      ],
+      configOptions: optionsFor("composer-2.5"),
     } });
   }
-  // Grok Build's refusal of a setting carried in a model id; this agent's models have none.
   const selecting = m.method === "session/set_model" ? m.params?.modelId : m.method === "session/set_config_option" && m.params?.configId === "model" ? m.params?.value : undefined;
-  const setting = /^([^[]+)\[([^=\]]+)/.exec(selecting ?? "");
-  if (setting) return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: `model '${setting[1]}' has no setting '${setting[2]}'` } });
-  if (selecting) currentModel = selecting;
+  if (selecting) {
+    const applied = applyModelValue(selecting);
+    if (applied.error) return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: applied.error } });
+  }
   if (m.method === "session/set_model") {
-    return out({ jsonrpc: "2.0", id: m.id, result: {} });
+    return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(currentModel) } });
   }
   if (m.method === "session/set_config_option") {
-    // The real agent answers a set with the current model's whole option list.
-    if (m.params?.configId) return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: [
-      { id: "model", currentValue: currentModel, options: [{ value: currentModel }] },
-    ] } });
+    if (m.params?.configId === "fast") {
+      return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(currentModel, String(m.params.value)) } });
+    }
+    if (m.params?.configId === "model") {
+      const applied = applyModelValue(m.params.value);
+      if (applied.error) return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: applied.error } });
+      return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(applied.model, applied.fast) } });
+    }
+    if (m.params?.configId) {
+      return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(currentModel) } });
+    }
     return out({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "Internal error" } });
   }
   if (m.method === "session/set_mode") {
     currentMode = m.params?.modeId || "agent";
-    return out({ jsonrpc: "2.0", id: m.id, result: {} });
+    return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(currentModel) } });
   }
   if (m.method === "session/prompt") {
     if (!Array.isArray(m.params?.prompt)) {

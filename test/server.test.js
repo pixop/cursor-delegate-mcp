@@ -1316,7 +1316,7 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
   const { EventEmitter } = await import("node:events");
   const clientFactory = () => {
     const acp = new EventEmitter();
-    const model = "composer-2.5";
+    const model = "grok-4.7";
     acp.sessionModels = { currentModelId: model };
     acp.configOptions = [
       { id: "model", currentValue: model },
@@ -1332,9 +1332,9 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
       ];
       return { sessionId: "sess-malformed" };
     };
-    acp.setModel = async () => {};
-    acp.setConfigOption = async () => {};
-    acp.setMode = async () => {};
+    acp.setModel = async () => ({ configOptions: acp.configOptions });
+    acp.setConfigOption = async () => ({ configOptions: acp.configOptions });
+    acp.setMode = async () => ({ configOptions: acp.configOptions });
     acp.prompt = async () => {
       acp.emit("update", { update: { sessionUpdate: "plan", entries: "not-an-array" } });
       acp.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "implemented" } } });

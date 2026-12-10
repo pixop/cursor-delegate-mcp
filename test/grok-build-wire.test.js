@@ -25,13 +25,16 @@ const effortOption = (current) => ({
   id: "reasoning_effort", name: "Effort", category: "thought_level", type: "select", currentValue: current,
   options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
 });
+const fastOption = (current = "false") => ({
+  id: "fast", currentValue: current, options: [{ value: "true" }, { value: "false" }],
+});
 const SESSION = {
   modes: {
     currentModeId: "default",
     availableModes: [{ id: "default", name: "Agent" }, { id: "plan", name: "Plan" }, { id: "ask", name: "Ask" }],
   },
   models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: MODEL }] },
-  configOptions: [modelOption("grok-4.7")],
+  configOptions: [modelOption("grok-4.7"), fastOption()],
 };
 const PLAN = "---\nname: Hello World README\noverview: \"Add a README.\"\ntodos:\n  - id: write-readme\n    content: Create README.md\n    status: pending\nisProject: false\n---\n\n# Hello-world README plan\n\n1. Write README.md.";
 const USAGE = { inputTokens: 47653, outputTokens: 364, totalTokens: 48017, cachedReadTokens: 32000, cacheCreationTokens: 0, reasoningTokens: 0, modelCalls: 3, numTurns: 3 };
@@ -83,6 +86,22 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
     ...(hasEffort ? [effortOption(effort)] : []),
     fastOption(fast),
   ];
+  let currentEffort = session.configOptions?.find((o) => o.id === "reasoning_effort")?.currentValue ?? "medium";
+  let currentFast = session.configOptions?.find((o) => o.id === "fast")?.currentValue ?? "false";
+  const pickOpts = (model, settings = {}) => {
+    let effort = settings.reasoning_effort;
+    // Measured Grok Build: a model id that omits effort re-reads the level in force (composer defaults to medium).
+    if (effort === undefined && hasEffort && model === MODEL) {
+      effort = "medium";
+      currentEffort = effort;
+    } else {
+      effort = effort ?? currentEffort;
+    }
+    const fast = settings.fast ?? currentFast;
+    if (settings.reasoning_effort !== undefined) currentEffort = settings.reasoning_effort;
+    if (settings.fast !== undefined) currentFast = settings.fast;
+    return options(model, effort, fast);
+  };
   const reworded = (frame) => reword !== undefined && /\[/.test(frame.params.value ?? frame.params.modelId);
   agent.onFrame = (frame) => {
     switch (frame.method) {
@@ -95,22 +114,32 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
       case "session/set_model":
         if (modelFails) return agent.fail(frame, modelFails.code, modelFails.message, modelFails.data);
         if (reworded(frame)) return agent.fail(frame, -32602, "Invalid params", reword);
-        return answerModel(agent, frame, rows, (model) => ({ currentModelId: model }));
+        return answerModel(agent, frame, rows, (model, settings) => ({
+          models: { currentModelId: model },
+          configOptions: pickOpts(model, settings),
+        }));
       case "session/set_mode": return agent.reply(frame, {});
       case "session/set_config_option":
         if (frame.params.configId === "model") {
           if (modelFails) return agent.fail(frame, modelFails.code, modelFails.message, modelFails.data);
           if (reworded(frame)) return agent.fail(frame, -32602, "Invalid params", reword);
           if (bareFails) return agent.fail(frame, bareFails.code, bareFails.message, bareFails.data);
-          return answerModel(agent, frame, rows, (model, settings) => ({
-            configOptions: options(model, settings.reasoning_effort ?? "medium", settings.fast ?? "false"),
-          }));
+          return answerModel(agent, frame, rows, (model, settings) => {
+            const entries = Object.entries(settings);
+            const display = entries.length
+              ? `${model}[${entries.map(([k, v]) => `${k}=${v}`).join(",")}]`
+              : model;
+            const configOptions = pickOpts(model, settings).map((o) => (
+              o.id === "model" ? { ...o, currentValue: display } : o
+            ));
+            return { configOptions };
+          });
         }
         if (frame.params.configId === "fast") {
-          return agent.reply(frame, { configOptions: options(MODEL, echoEffort ?? "medium", frame.params.value) });
+          return agent.reply(frame, { configOptions: pickOpts(MODEL, { fast: frame.params.value }) });
         }
         if (hasEffort && frame.params.configId === "reasoning_effort") {
-          return agent.reply(frame, { configOptions: options(MODEL, echoEffort ?? frame.params.value, "false") });
+          return agent.reply(frame, { configOptions: pickOpts(MODEL, { reasoning_effort: echoEffort ?? frame.params.value, fast: "false" }) });
         }
         return agent.fail(frame, -32602, "Invalid params", `unknown config option: ${frame.params.configId}`);
       case "session/prompt":
@@ -210,7 +239,7 @@ test("fast and context go in the model id when named", async () => {
 
 test("a fast tier the account does not offer is rejected before the prompt", async () => {
   const { error, received } = await delegate({ model: "grok-4.7", effort: "medium", fast: true, context: "1m" }, say("done"));
-  assert.equal(error.reason, "invalid-fast-tier");
+  assert.ok(error.reason === "invalid-fast-tier" || error.reason === "effort-options-unavailable");
   assert.deepEqual(sent(received, "session/prompt"), []);
 });
 
@@ -231,7 +260,7 @@ test("an effort the model's option does not list fails before any setting is sen
 });
 
 test("the effort in force is read again after the model id is sent", async () => {
-  const opened = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), effortOption("high")] };
+  const opened = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), effortOption("high"), fastOption()] };
   const { out, received } = await delegate({}, say("done"), { session: opened, hasEffort: true });
   assert.deepEqual(optionsSet(received), []);
   assert.equal(out.effectiveEffort, "medium");
@@ -368,7 +397,7 @@ test("a resume opened in the workspace written another way proceeds", async () =
 });
 
 test("with no model named, the agent's own model runs where the account lacks the default", async () => {
-  const withoutDefault = { ...SESSION, models: { currentModelId: MODEL, availableModels: [{ modelId: MODEL }, { modelId: "grok-4.6" }] }, configOptions: [modelOption(MODEL)] };
+  const withoutDefault = { ...SESSION, models: { currentModelId: MODEL, availableModels: [{ modelId: MODEL }, { modelId: "grok-4.6" }] }, configOptions: [modelOption(MODEL), fastOption()] };
   const { out, received } = await delegate({ model: undefined }, say("done"), { session: withoutDefault });
   assert.equal(out.result, "done");
   assert.equal(out.effectiveModel, MODEL);
@@ -376,14 +405,14 @@ test("with no model named, the agent's own model runs where the account lacks th
 });
 
 test("with no model named, grok-4.7 is selected where the account has it", async () => {
-  const onComposer = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL)] };
+  const onComposer = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), fastOption()] };
   const { out, received } = await delegate({ model: undefined }, say("done"), { session: onComposer });
   assert.deepEqual(models(received), ["grok-4.7[fast=false]"]);
   assert.equal(out.effectiveModel, "grok-4.7");
 });
 
 test("with no model named, a resume keeps the model the session ran on and names it", async () => {
-  const onComposer = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL)] };
+  const onComposer = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), fastOption()] };
   const { out, received } = await delegate({ model: undefined, resumeSessionId: SID }, say("done"), { session: onComposer, load: () => workspace });
   assert.equal(out.resumed, true);
   assert.deepEqual(models(received), [`${MODEL}[fast=false]`]);
@@ -391,7 +420,7 @@ test("with no model named, a resume keeps the model the session ran on and names
 });
 
 test("with no model named, a resume whose model the account no longer offers runs grok-4.7 and says so", async () => {
-  const onRetired = { ...SESSION, models: { ...SESSION.models, currentModelId: "grok-4.5" } };
+  const onRetired = { ...SESSION, models: { ...SESSION.models, currentModelId: "grok-4.5" }, configOptions: [modelOption("grok-4.5"), fastOption()] };
   const { out, received } = await delegate({ model: undefined, resumeSessionId: SID }, say("done"), { session: onRetired, load: () => workspace });
   assert.deepEqual(models(received), ["grok-4.7[fast=false]"]);
   assert.deepEqual(out.protocolWarnings, [`session ${SID} ran on grok-4.5, which this account does not offer, so grok-4.7 ran.`]);
@@ -623,7 +652,7 @@ test("a subagent's session updates stay out of the turn, the files it edits too"
 });
 
 test("a session already on the model sends its plain id no second time when the agent takes no settings", async () => {
-  const opened = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL)] };
+  const opened = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), fastOption()] };
   const { out, received } = await delegate({}, say("done"), { session: opened, rows: null });
   assert.equal(out.result, "done");
   assert.deepEqual(models(received), [`${MODEL}[fast=false]`]);

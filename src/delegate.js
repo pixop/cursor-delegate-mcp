@@ -14,7 +14,7 @@ import { normalizeAgentReportedFiles } from "./agent-reported-files.js";
 import { makeTurnState } from "./turn-state.js";
 import { makeError } from "./errors.js";
 import { PLAN_PRIORITIES, PLAN_STATUSES } from "./acp-enums.js";
-import { isThoughtLevel, optionsFrom, resolveEffort } from "./model-options.js";
+import { isThoughtLevel, resolveEffort } from "./model-options.js";
 import { transcriptFrames } from "./jsonrpc.js";
 import { DEFAULT_MODEL, delegateEnvMs, isCursorEngine } from "./engine-profile.js";
 import {
@@ -22,6 +22,7 @@ import {
   SETTING_VALUE,
   DEFAULT_DISCOVERY_MS,
   assertVerifiedPrePrompt,
+  applyConfig,
   applyEffortConfig,
   applyFastSeparate,
   bareModelId,
@@ -29,10 +30,14 @@ import {
   discoveryEngineProfile,
   effectiveEffortProjection,
   guardDiscoveryClient,
+  mergeConfigObservation,
   probeModelCapabilities,
+  restoreSessionSettings,
   selectModelInline,
   setModelId,
+  snapshotSessionSettings,
   usesInlineModelSettings,
+  verifyFastTier,
 } from "./acp-verification.js";
 
 export { DEFAULT_MODEL };
@@ -385,6 +390,27 @@ export async function runDelegate({
   // session/load replays the previous turn as ordinary updates. state.reset() clears what they
   // set; only this guard keeps them out of progress.
   client.on("background-task", (update) => { if (promptInFlight) state.recordBackgroundTask(update); });
+  const setupState = { observedOptions: /** @type {any[]|undefined} */ (undefined) };
+  const absorbSetupOptions = (res) => {
+    const opts = mergeConfigObservation(client, res);
+    if (opts) setupState.observedOptions = opts;
+    return opts;
+  };
+  const onSetupConfigUpdate = (u) => {
+    if (promptInFlight || !sessionId) return;
+    if (typeof u?.sessionId === "string" && u.sessionId !== sessionId) return;
+    const up = u?.update || {};
+    const incoming = Array.isArray(up.configOptions)
+      ? up.configOptions
+      : up.sessionUpdate === "config_option_update" && Array.isArray(up.options)
+        ? up.options
+        : undefined;
+    if (incoming) {
+      client.configOptions = incoming;
+      setupState.observedOptions = incoming;
+    }
+  };
+  client.on("update", onSetupConfigUpdate);
   const recordEdits = (up) => {
     // Array.isArray, not `|| []`: iterating a non-array throws in the readline callback, an
     // uncaught exception that takes down the whole server.
@@ -483,6 +509,7 @@ export async function runDelegate({
       supervisor.setSessionId(sessionId);
       onSessionReady?.(sessionId, client);
       chosenModel = chooseModel(client, model, !!resumeSessionId && !resumeMissed);
+      const targetModel = bareModelId(chosenModel);
       const ranOn = client.sessionModels?.currentModelId;
       if (model === undefined && resumeSessionId && !resumeMissed && typeof ranOn === "string" && ranOn && ranOn !== chosenModel) {
         settingWarnings.push(`session ${resumeSessionId} ran on ${ranOn}, which this account does not offer, so ${chosenModel} ran.`);
@@ -491,6 +518,13 @@ export async function runDelegate({
       let selected = client.sessionModels?.currentModelId === chosenModel;
       // The selected model's options as last reported, for effectiveEffort.
       let observedOptions = selected ? client.configOptions : undefined;
+      const adoptObserved = (opts) => {
+        if (opts) {
+          observedOptions = opts;
+          setupState.observedOptions = opts;
+        }
+        return opts;
+      };
       // Effort goes through the option a model lists for it (Grok Build's guide); where it lists
       // none, effort is a setting in the model id like fast and context.
       const settings = [];
@@ -498,7 +532,7 @@ export async function runDelegate({
       if (effort !== undefined) {
         // Which of the two depends on the model's own list, known once it is selected.
         if (!selected) {
-          observedOptions = await setModelId(client, sessionId, chosenModel);
+          adoptObserved(await setModelId(client, sessionId, chosenModel));
           selected = true;
         } else if (!observedOptions && Array.isArray(client.configOptions)) {
           observedOptions = client.configOptions;
@@ -519,18 +553,20 @@ export async function runDelegate({
         : { applied: [], refused: [], sent: false, options: observedOptions };
       if (inlineSettings) {
         if (refused.length) failRefusedSettings(refused, settingWarnings);
-        if (sent) observedOptions = options;
+        if (sent) adoptObserved(options);
         if (!selected && !sent) {
-          observedOptions = await setModelId(client, sessionId, chosenModel);
+          adoptObserved(await setModelId(client, sessionId, chosenModel));
           selected = true;
         }
       } else if (!selected) {
-        observedOptions = await setModelId(client, sessionId, chosenModel);
+        adoptObserved(await setModelId(client, sessionId, chosenModel));
         selected = true;
       }
+      let fastTierFallback = false;
       if (!inlineSettings) {
         const fastRes = await applyFastSeparate(client, sessionId, fast);
-        observedOptions = fastRes.options ?? observedOptions;
+        if (fastRes.options) adoptObserved(fastRes.options);
+        fastTierFallback = fastRes.inlineFallback === true;
         if (fastRes.inlineFallback) {
           const tier = await selectModelInline(
             client,
@@ -540,13 +576,30 @@ export async function runDelegate({
             selected,
           );
           if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
-          if (tier.options) observedOptions = tier.options;
+          if (tier.options) adoptObserved(tier.options);
+        }
+      }
+      if (!inlineSettings && context !== undefined && SETTING_VALUE.test(context)) {
+        const ctx = await applyConfig(client, sessionId, "context", context);
+        if (ctx.unsupported) {
+          settingWarnings.push(`context ${context} was not applied: this agent does not expose a context option.`);
+        } else {
+          adoptObserved(absorbSetupOptions(ctx.res));
         }
       }
       if (listedEffort) {
-        observedOptions = optionsFrom(await applyEffortConfig(client, sessionId, chosenModel, listedEffort));
+        const effortRes = await applyEffortConfig(client, sessionId, chosenModel, listedEffort);
+        const effortOpts = absorbSetupOptions(effortRes);
+        if (!effortOpts) {
+          throw makeError(
+            "effort-options-unavailable",
+            `Cannot verify effort after ${JSON.stringify(listedEffort.value)}: the agent returned no config options.`,
+          );
+        }
+        adoptObserved(effortOpts);
       }
-      await client.setMode(sessionId, modeIdFor(client, mode));
+      adoptObserved(absorbSetupOptions(await client.setMode(sessionId, modeIdFor(client, mode))));
+      if (setupState.observedOptions) observedOptions = setupState.observedOptions;
       const observedModel = readObservedModel(client, observedOptions);
       if (!observedModel) {
         throw makeError(
@@ -554,10 +607,10 @@ export async function runDelegate({
           "Cannot verify model: the agent did not report a selected model before the prompt.",
         );
       }
-      chosenModel = observedModel;
+      if (fastTierFallback && observedOptions) verifyFastTier(observedOptions, fast);
       const verified = assertVerifiedPrePrompt(client, observedOptions, {
         model: observedModel,
-        requestedModel: model,
+        requestedModel: model !== undefined ? model : targetModel,
         effort,
         fast,
         effortInline: applied.some((s) => s.name === EFFORT_SETTING),
@@ -720,6 +773,7 @@ export async function runDelegate({
     try { onTurnEnd?.(); } catch {}
     clearInterval(heartbeat);
     signal?.removeEventListener("abort", onAbort);
+    client.removeListener("update", onSetupConfigUpdate);
     try { supervisor.finish(); } catch {}
     // Awaited: a host may close stdin on the result, and on Windows the server's exit does not take
     // a running agent with it (server.smoke.test.js). A stop that cannot confirm the exit is noted.
@@ -775,22 +829,30 @@ export async function discoverCapabilities({
         guardDiscoveryClient(client);
         await client.initialize();
         const sess = await client.newSession(tmp);
+        const baseline = snapshotSessionSettings(client);
         const offered = (client.sessionModels?.availableModels ?? [])
           .map((m) => m?.modelId)
           .filter((id) => typeof id === "string");
         /** @type {Record<string, { efforts: string[], fast: boolean[] }>} */
         const perModel = Object.fromEntries(offered.map((id) => [id, { efforts: [], fast: [] }]));
         const verifiedIds = [];
+        let settingsRestored = true;
         for (const modelId of offered) {
           const probe = await probeModelCapabilities(client, sess.sessionId, modelId, engine);
           warnings.push(...probe.warnings);
           perModel[modelId] = probe.perModel;
           if (probe.verified && probe.perModel.fast?.includes(false)) verifiedIds.push(modelId);
+          const restore = await restoreSessionSettings(client, sess.sessionId, baseline, engine);
+          if (!restore.ok) {
+            settingsRestored = false;
+            warnings.push(`discovery could not restore provider settings after probing ${modelId}: ${restore.reason}`);
+          }
         }
+        const verified = verifiedIds.length > 0 && settingsRestored;
         return {
-          models: verifiedIds,
+          models: verified ? verifiedIds : [],
           perModel,
-          verified: verifiedIds.length > 0,
+          verified,
           probeMethod,
           warnings,
           probedAt,

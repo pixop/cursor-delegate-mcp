@@ -155,9 +155,20 @@ export class AcpClient extends EventEmitter {
   // yoloMode turns on Grok Build's always-approve; the session then reports yolo: true (measured).
   async newSession(cwd) { return this._captureSession(await this._setup("session/new", { cwd, mcpServers: [], _meta: { yoloMode: true } })); }
   async loadSession(sessionId, cwd) { return this._captureSession(await this._setup("session/load", { sessionId, cwd, mcpServers: [], _meta: { yoloMode: true } })); }
-  setModel(sessionId, modelId) { return this._setup("session/set_model", { sessionId, modelId }); }
-  setConfigOption(sessionId, configId, value) { return this._setup("session/set_config_option", { sessionId, configId, value: String(value) }); } // configId, not optionId; ACP wants a string value
-  setMode(sessionId, modeId) { return this._setup("session/set_mode", { sessionId, modeId }); }
+  _mergeSetupReply(res) {
+    if (Array.isArray(res?.configOptions)) this.configOptions = res.configOptions;
+    if (res?.models) this.sessionModels = res.models;
+    return res;
+  }
+  async setModel(sessionId, modelId) {
+    return this._mergeSetupReply(await this._setup("session/set_model", { sessionId, modelId }));
+  }
+  async setConfigOption(sessionId, configId, value) {
+    return this._mergeSetupReply(await this._setup("session/set_config_option", { sessionId, configId, value: String(value) }));
+  }
+  async setMode(sessionId, modeId) {
+    return this._mergeSetupReply(await this._setup("session/set_mode", { sessionId, modeId }));
+  }
   // Every request before the task prompt. A reply that lands once setup ended, at a cancel or a
   // failed delegation, is refused too, so no setup step runs on from it.
   async _setup(method, params) {

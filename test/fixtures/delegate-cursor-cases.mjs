@@ -15,7 +15,8 @@ function stubClient(sessionId) {
   client.configOptions = [];
   client.start = async () => {};
   client.initialize = async () => {};
-  client.setMode = async () => {};
+  client.setMode = async () => ({ configOptions: client.configOptions });
+  client.setModel = async () => ({ configOptions: client.configOptions });
   client.getTranscript = () => "";
   client.stop = async () => true;
   client.newSession = async () => ({ sessionId });

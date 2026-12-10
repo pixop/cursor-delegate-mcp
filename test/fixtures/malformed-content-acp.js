@@ -13,11 +13,23 @@ rl.on("line", (line) => {
   if (m.method === "initialize") {
     return out({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   }
+  let currentModel = "grok-4.7";
+  const stubOptions = () => ([
+    { id: "model", currentValue: currentModel, options: [{ value: currentModel }, { value: "composer-2.5" }] },
+    { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+  ]);
   if (m.method === "session/new") {
-    return out({ jsonrpc: "2.0", id: m.id, result: { sessionId: "sess-bad", models: { currentModelId: "composer-2.5" } } });
+    return out({ jsonrpc: "2.0", id: m.id, result: { sessionId: "sess-bad", models: { currentModelId: currentModel }, configOptions: stubOptions() } });
   }
-  if (m.method === "session/set_config_option" || m.method === "session/set_mode" || m.method === "session/set_model") {
-    return out({ jsonrpc: "2.0", id: m.id, result: {} });
+  if (m.method === "session/set_model") {
+    currentModel = String(m.params?.modelId || currentModel).split("[")[0];
+    return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: stubOptions(), models: { currentModelId: currentModel } } });
+  }
+  if (m.method === "session/set_config_option" || m.method === "session/set_mode") {
+    if (m.method === "session/set_config_option" && m.params?.configId === "model") {
+      currentModel = String(m.params.value).split("[")[0];
+    }
+    return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: stubOptions(), models: { currentModelId: currentModel } } });
   }
   if (m.method === "session/prompt") {
     const sid = m.params?.sessionId || "sess-bad";

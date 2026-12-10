@@ -13,6 +13,8 @@ import {
   readObservedModel,
   selectModelInline,
   setModelId,
+  snapshotSessionSettings,
+  restoreSessionSettings,
   verifyFastTier,
   verifyRequestedEffort,
 } from "../src/acp-verification.js";
@@ -46,9 +48,9 @@ test("applyFastSeparate rejects fast=true when the option is missing", async () 
   );
 });
 
-test("assertVerifiedPrePrompt skips option readback when effort was applied inline", () => {
+test("assertVerifiedPrePrompt accepts inline effort echoed in the model id", () => {
   const client = { sessionModels: { currentModelId: "grok-4.7" } };
-  const out = assertVerifiedPrePrompt(client, [{ id: "model", currentValue: "grok-4.7" }, { id: "fast", currentValue: "false" }], {
+  const out = assertVerifiedPrePrompt(client, [{ id: "model", currentValue: "grok-4.7[reasoning_effort=medium]" }, { id: "fast", currentValue: "false" }], {
     model: "grok-4.7",
     effort: "medium",
     fast: false,
@@ -117,9 +119,9 @@ test("verifyRequestedEffort enforces availability, acceptance, and live readback
   assert.equal(verifyRequestedEffort(opts, "m", "high")?.value, "high");
 });
 
-test("observedFastTier distinguishes missing evidence from explicit false", () => {
+test("observedFastTier requires an explicit fast option value", () => {
   assert.equal(observedFastTier([{ id: "fast", currentValue: "false" }]), false);
-  assert.equal(observedFastTier([{ id: "model", currentValue: "m" }]), false);
+  assert.equal(observedFastTier([{ id: "model", currentValue: "m" }]), undefined);
   assert.equal(observedFastTier([{ id: "fast", options: [{ value: "true" }] }]), undefined);
 });
 
@@ -290,4 +292,34 @@ test("selectModelInline invalid effort with a named setting is invalid-effort", 
     () => selectModelInline(client, "s", "m", [{ name: "reasoning_effort", value: "high", arg: "effort", asked: true }], false),
     (err) => err.reason === "invalid-effort",
   );
+});
+
+test("restoreSessionSettings returns to the baseline model and fast tier", async () => {
+  const opts = modelOptions("gpt-6.2-sol", "high", "false");
+  const client = {
+    sessionModels: { currentModelId: "gpt-6.2-sol" },
+    configOptions: opts,
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        const bare = String(value).split("[")[0];
+        client.configOptions = modelOptions(bare);
+        client.sessionModels = { currentModelId: bare };
+      } else if (configId === "fast") {
+        client.configOptions = client.configOptions.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+      } else if (configId === "reasoning_effort") {
+        client.configOptions = modelOptions("gpt-6.2-sol", String(value), client.configOptions.find((o) => o.id === "fast")?.currentValue ?? "false");
+      }
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+    setModel: async (_s, id) => {
+      client.configOptions = modelOptions(String(id).split("[")[0]);
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+  };
+  const baseline = snapshotSessionSettings(client);
+  client.configOptions = modelOptions("gpt-6.2-astra", "low", "true");
+  const restored = await restoreSessionSettings(client, "s", baseline, { inlineSettings: false });
+  assert.equal(restored.ok, true);
+  assert.equal(snapshotSessionSettings(client).model, baseline.model);
+  assert.equal(snapshotSessionSettings(client).fast, "false");
 });

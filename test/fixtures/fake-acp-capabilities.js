@@ -70,8 +70,13 @@ rl.on("line", (line) => {
       const bracket = /\[([^\]]+)\]/.exec(raw)?.[1] ?? "";
       /** @type {string|undefined} */
       let bracketFast;
+      /** @type {string|undefined} */
+      let bracketEffort;
       for (const pair of bracket.split(",").filter(Boolean)) {
         const [name, val] = pair.split("=");
+        if (name === "reasoning_effort" && typeof val === "string") {
+          bracketEffort = val;
+        }
         if (name === "fast") {
           if (val !== "true" && val !== "false") {
             return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: `setting 'fast' has no value '${val}'` } });
@@ -86,7 +91,8 @@ rl.on("line", (line) => {
         return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: "unknown model" } });
       }
       currentModel = bare;
-      currentEffort = bare === "composer-2.5" ? "medium" : currentEffort;
+      if (bracketEffort !== undefined) currentEffort = bracketEffort;
+      else if (bare === "composer-2.5") currentEffort = "medium";
       let opts = optionsFor(bare, currentEffort);
       if (bracketFast !== undefined) {
         opts = opts.map((o) => (o.id === "fast" ? { ...o, currentValue: bracketFast } : o));
