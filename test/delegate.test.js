@@ -2669,6 +2669,97 @@ test("runDelegate rejects contradictory selector and inline effort before prompt
   assert.equal(prompted, false);
 });
 
+test("runDelegate rejects when a setup notification disagrees with the mode reply on model or effort", async () => {
+  let prompted = false;
+  await assert.rejects(
+    () => runDelegate({
+      spec: "task", model: "composer-2.5", effort: "high", workspace: process.cwd(),
+      clientFactory: () => {
+        const client = stubClient("sess-mode-split");
+        const wanted = [
+          { id: "model", currentValue: modelDisplay("composer-2.5") },
+          { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+          { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+        ];
+        client.newSession = async () => {
+          client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+          client.configOptions = wanted;
+          return { sessionId: "sess-mode-split" };
+        };
+        client.setModel = async () => ({ configOptions: wanted, models: client.sessionModels });
+        client.setConfigOption = async (_sid, configId, value) => {
+          if (configId === "reasoning_effort") {
+            client.configOptions = wanted.map((o) => (
+              o.id === "reasoning_effort" ? { ...o, currentValue: String(value) } : o
+            ));
+          }
+          return { configOptions: client.configOptions };
+        };
+        let modeCalls = 0;
+        client.setMode = async () => {
+          modeCalls++;
+          if (modeCalls === 1) {
+            client.emit("update", {
+              sessionId: "sess-mode-split",
+              update: {
+                sessionUpdate: "config_option_update",
+                options: [
+                  { id: "model", currentValue: modelDisplay("gpt-6.2-sol") },
+                  { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+                  { id: "reasoning_effort", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+                ],
+              },
+            });
+            return { configOptions: wanted };
+          }
+          return {};
+        };
+        client.prompt = async () => {
+          prompted = true;
+          return { stopReason: "end_turn" };
+        };
+        return client;
+      },
+    }),
+    (err) => err.reason === "unknown-model" || err.reason === "invalid-effort",
+  );
+  assert.equal(prompted, false);
+});
+
+test("runDelegate enables fast=true through an inline variant when the standalone fast option is missing", async () => {
+  const variants = ["composer-2.5", "composer-2.5[fast=true]", "composer-2.5[fast=false]"];
+  const out = await runDelegate({
+    spec: "task", model: "composer-2.5", fast: true, workspace: process.cwd(),
+    clientFactory: () => {
+      const client = stubClient("sess-inline-fast");
+      let current = "composer-2.5[fast=false]";
+      client.newSession = async () => {
+        client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+        client.configOptions = [{ id: "model", currentValue: current, options: variants.map((value) => ({ value })) }];
+        return { sessionId: "sess-inline-fast" };
+      };
+      client.setConfigOption = async (_sid, configId, value) => {
+        if (configId === "fast") {
+          throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" });
+        }
+        if (configId === "model") {
+          current = String(value);
+          client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+          client.sessionModels = { currentModelId: "composer-2.5" };
+        }
+        return { configOptions: client.configOptions, models: client.sessionModels };
+      };
+      client.setModel = async (_s, id) => {
+        current = String(id);
+        client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+        return { configOptions: client.configOptions, models: client.sessionModels };
+      };
+      return client;
+    },
+  });
+  assert.equal(out.effectiveFast, true);
+});
+
 test("runDelegate rejects a stale setup reply that overwrites a newer fast-tier notification", async () => {
   let prompted = false;
   await assert.rejects(

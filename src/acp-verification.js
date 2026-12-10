@@ -8,6 +8,38 @@ import {
   resolveEffort,
 } from "./model-options.js";
 
+function bareModelFromOptions(options) {
+  const v = (Array.isArray(options) ? options : []).find((o) => o?.id === "model")?.currentValue;
+  return typeof v === "string" ? bareModelId(v) : "";
+}
+
+/** Level selectors only; boolean thinking toggles are ignored for contradiction checks. */
+function effortLevelSignature(options) {
+  const map = effortSettings(options);
+  if (!map) return "";
+  return Object.entries(map)
+    .filter(([, value]) => value !== "true" && value !== "false")
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, value]) => `${id}=${value}`)
+    .join(",");
+}
+
+/** Whether two setup option snapshots disagree on model, effort level, or fast tier. */
+export function setupObservationDiffers(prior, next) {
+  if (!prior || !next) return false;
+  const priorModel = bareModelFromOptions(prior);
+  const nextModel = bareModelFromOptions(next);
+  if (priorModel && nextModel && priorModel !== nextModel) return true;
+  try {
+    const prevFast = fastCurrentValue(prior);
+    const nextFast = fastCurrentValue(next);
+    if (prevFast !== undefined && nextFast !== undefined && prevFast !== nextFast) return true;
+  } catch {
+    return true;
+  }
+  return effortLevelSignature(prior) !== effortLevelSignature(next);
+}
+
 export const EFFORT_SETTING = "reasoning_effort";
 export const SETTING_VALUE = /^[\w.-]+$/;
 export const DEFAULT_DISCOVERY_MS = 60000;
@@ -198,8 +230,29 @@ export function assertEffortReadbackConsistent(options, effort) {
     );
   }
   if (map) {
-    const values = [...new Set(Object.values(map))];
-    if (values.length > 1 || (values.length === 1 && values[0] !== effort)) {
+    const resolved = resolveEffort(options, effort);
+    if (resolved.status === "matched") {
+      if (map[resolved.id] !== effort) {
+        throw makeError(
+          "invalid-effort",
+          `Cannot verify effort ${JSON.stringify(effort)}: observed ${JSON.stringify(map[resolved.id])}.`,
+        );
+      }
+      for (const [id, value] of Object.entries(map)) {
+        if (id === resolved.id || value === "true" || value === "false") continue;
+        if (value !== effort) {
+          throw makeError(
+            "invalid-effort",
+            `Cannot verify effort ${JSON.stringify(effort)}: contradictory effort controls report ${JSON.stringify(map)}.`,
+          );
+        }
+      }
+      return;
+    }
+    const levelValues = [...new Set(
+      Object.values(map).filter((value) => value !== "true" && value !== "false"),
+    )];
+    if (levelValues.length > 1 || (levelValues.length === 1 && levelValues[0] !== effort)) {
       throw makeError(
         "invalid-effort",
         `Cannot verify effort ${JSON.stringify(effort)}: contradictory effort controls report ${JSON.stringify(map)}.`,
@@ -395,16 +448,28 @@ export async function setModelId(client, sessionId, id) {
     if (err?.code !== -32601) throw err;
   }
   const res = await client.setModel(sessionId, id);
-  mergeConfigObservation(client, res);
+  const optsFromRes = optionsFrom(res);
+  if (optsFromRes) {
+    mergeConfigObservation(client, res);
+  } else {
+    if (res?.models) client.sessionModels = res.models;
+    client.configOptions = undefined;
+  }
   const want = bareModelId(id);
   const observed = readObservedModel(client, client.configOptions);
-  if (observed === want) {
-    return Array.isArray(client.configOptions) ? client.configOptions : [];
+  if (observed !== want) {
+    throw makeError(
+      "unknown-model",
+      `Cannot verify model ${JSON.stringify(id)}: the agent returned no config options after selection.`,
+    );
   }
-  throw makeError(
-    "unknown-model",
-    `Cannot verify model ${JSON.stringify(id)}: the agent returned no config options after selection.`,
-  );
+  if (!Array.isArray(client.configOptions) || client.configOptions.length === 0) {
+    throw makeError(
+      "unknown-model",
+      `Cannot verify model ${JSON.stringify(id)}: the agent reported ${JSON.stringify(observed)} but returned no config options for that selection.`,
+    );
+  }
+  return client.configOptions;
 }
 
 export async function applyEffortConfig(client, sessionId, model, resolved) {
@@ -427,9 +492,6 @@ export async function applyEffortConfig(client, sessionId, model, resolved) {
 export async function applyFastSeparate(client, sessionId, fast) {
   const r = await applyConfig(client, sessionId, "fast", String(fast));
   if (r.unsupported) {
-    if (fast === true) {
-      throw makeError("invalid-fast-tier", "Cannot enable fast tier: this model does not expose a fast option.");
-    }
     return { inlineFallback: true };
   }
   const options = mergeConfigObservation(client, r.res);
@@ -502,7 +564,7 @@ function verifyInlineSettingsReadback(model, settings, options) {
   }
 }
 
-function advertisedFastTrueVariant(options, modelId) {
+export function advertisedFastTrueVariant(options, modelId) {
   const modelOpt = (Array.isArray(options) ? options : []).find((o) => o?.id === "model");
   return allowedValues(modelOpt).find((v) => bareModelId(v) === modelId && /(?:^|,|\[)fast=true/.test(v));
 }

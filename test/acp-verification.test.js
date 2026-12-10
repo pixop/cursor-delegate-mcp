@@ -43,15 +43,13 @@ test("assertModelMatchesRequest enforces an explicit model request", () => {
   );
 });
 
-test("applyFastSeparate rejects fast=true when the option is missing", async () => {
+test("applyFastSeparate returns inline fallback when fast=true is unsupported", async () => {
   const client = {
     configOptions: [{ id: "model", currentValue: "m" }],
     setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" }); },
   };
-  await assert.rejects(
-    () => applyFastSeparate(client, "s", true),
-    (err) => err.reason === "invalid-fast-tier",
-  );
+  const out = await applyFastSeparate(client, "s", true);
+  assert.equal(out.inlineFallback, true);
 });
 
 test("assertVerifiedPrePrompt accepts inline effort echoed in the model id", () => {
@@ -225,12 +223,32 @@ test("assertEffortReadbackConsistent rejects inline and selector disagreement", 
   );
 });
 
-test("setModelId accepts legacy session/set_model confirmation without configOptions", async () => {
+test("setModelId rejects session/set_model that reports only model metadata", async () => {
+  const client = {
+    sessionModels: { currentModelId: "other" },
+    configOptions: [
+      { id: "model", currentValue: "other" },
+      { id: "fast", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+    ],
+    setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32601 }); },
+    setModel: async (_s, id) => ({ models: { currentModelId: String(id).split("[")[0] } }),
+  };
+  await assert.rejects(
+    () => setModelId(client, "s", "wanted"),
+    (err) => err.reason === "unknown-model" && /no config options/.test(err.message),
+  );
+  assert.equal(client.configOptions, undefined);
+});
+
+test("setModelId accepts legacy session/set_model confirmation with config options", async () => {
   const client = {
     sessionModels: { currentModelId: "legacy" },
     configOptions: [{ id: "model", currentValue: "legacy" }],
     setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32601 }); },
-    setModel: async (_s, id) => ({ models: { currentModelId: String(id).split("[")[0] } }),
+    setModel: async (_s, id) => ({
+      models: { currentModelId: String(id).split("[")[0] },
+      configOptions: [{ id: "model", currentValue: String(id).split("[")[0] }],
+    }),
   };
   const opts = await setModelId(client, "s", "legacy");
   assert.equal(readObservedModel(client, opts), "legacy");
@@ -610,6 +628,22 @@ test("probeModelCapabilities rejects contradictory session and option model read
   const out = await probeModelCapabilities(client, "s", "gpt-6.2-sol", { inlineSettings: false });
   assert.equal(out.verified, false);
   assert.ok(out.warnings.some((w) => /Contradictory model readback/.test(w)));
+});
+
+test("assertEffortReadbackConsistent allows a thinking toggle alongside the requested level", () => {
+  const options = [
+    { id: "model", currentValue: "m" },
+    { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    { id: "thinking", category: "thought_level", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+    { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+  ];
+  assert.doesNotThrow(() => assertEffortReadbackConsistent(options, "high"));
+  const out = assertVerifiedPrePrompt(
+    { sessionModels: { currentModelId: "m" }, configOptions: options },
+    options,
+    { model: "m", effort: "high", fast: false },
+  );
+  assert.equal(out.effectiveEffort, "high");
 });
 
 test("assertVerifiedPrePrompt rejects contradictory selector and inline effort", () => {

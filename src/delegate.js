@@ -29,7 +29,7 @@ import {
   readObservedModel,
   discoveryEngineProfile,
   effectiveEffortProjection,
-  fastCurrentValue,
+  advertisedFastTrueVariant,
   guardDiscoveryClient,
   mergeConfigObservation,
   parseInlineModelParams,
@@ -37,6 +37,7 @@ import {
   restoreSessionSettings,
   selectModelInline,
   setModelId,
+  setupObservationDiffers,
   snapshotModelSessionSettings,
   snapshotSessionSettings,
   usesInlineModelSettings,
@@ -455,18 +456,9 @@ export async function runDelegate({
       return opts;
     }
     const prior = setupState.observedOptions;
-    if (prior && setupState.notificationGeneration > rpcGen) {
-      try {
-        const prevFast = fastCurrentValue(prior);
-        const nextFast = fastCurrentValue(opts);
-        if (prevFast !== undefined && nextFast !== undefined && prevFast !== nextFast) {
-          client.configOptions = prior;
-          return prior;
-        }
-      } catch {
-        client.configOptions = prior;
-        return prior;
-      }
+    if (prior && setupState.notificationGeneration > rpcGen && setupObservationDiffers(prior, opts)) {
+      client.configOptions = prior;
+      return prior;
     }
     setupState.observedOptions = opts;
     client.configOptions = opts;
@@ -646,15 +638,35 @@ export async function runDelegate({
         fastTierFallback = fastRes.inlineFallback === true;
         if (fastRes.inlineFallback) {
           const inlineFastRpc = beginSetupRpc();
-          const tier = await selectModelInline(
-            client,
-            sessionId,
-            chosenModel,
-            [{ name: "fast", value: String(fast), arg: "fast", asked: fast === true }],
-            selected,
-          );
-          if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
-          if (tier.options) adoptObserved(tier.options, inlineFastRpc);
+          if (fast === true) {
+            const variant = advertisedFastTrueVariant(
+              setupState.observedOptions ?? client.configOptions,
+              chosenModel,
+            );
+            if (variant) {
+              adoptObserved(await setModelId(client, sessionId, variant), inlineFastRpc);
+            } else {
+              const tier = await selectModelInline(
+                client,
+                sessionId,
+                chosenModel,
+                [{ name: "fast", value: "true", arg: "fast", asked: true }],
+                selected,
+              );
+              if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
+              if (tier.options) adoptObserved(tier.options, inlineFastRpc);
+            }
+          } else {
+            const tier = await selectModelInline(
+              client,
+              sessionId,
+              chosenModel,
+              [{ name: "fast", value: "false", arg: "fast", asked: false }],
+              selected,
+            );
+            if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
+            if (tier.options) adoptObserved(tier.options, inlineFastRpc);
+          }
         }
       }
       if (!inlineSettings && context !== undefined && SETTING_VALUE.test(context)) {
@@ -915,6 +927,8 @@ export async function discoverCapabilities({
   let discoverySessionId;
   /** @type {ReturnType<typeof snapshotSessionSettings> | undefined} */
   let discoverySessionBaseline;
+  let discoveryOpeningRestored = false;
+  const emergencyRestoreMs = Math.min(2000, Math.max(250, Math.floor(deadlineMs / 4)));
   /** @type {import("./session-supervisor.js").SessionSupervisor | undefined} */
   let supervisor;
   const run = async () => {
@@ -963,6 +977,8 @@ export async function discoverCapabilities({
         if (!sessionRestore.ok) {
           settingsRestored = false;
           warnings.push(`discovery could not restore opening session settings: ${sessionRestore.reason}`);
+        } else {
+          discoveryOpeningRestored = true;
         }
         const verified = verifiedIds.length > 0 && settingsRestored;
         return {
@@ -1005,21 +1021,31 @@ export async function discoverCapabilities({
   } finally {
     clearTimeout(timer);
     try { supervisor?.finish(); } catch {}
-    if (client && discoverySessionId && discoverySessionBaseline) {
+    if (client && discoverySessionId && discoverySessionBaseline && !discoveryOpeningRestored) {
       try {
-        const emergency = await restoreSessionSettings(
-          client,
-          discoverySessionId,
-          discoverySessionBaseline,
-          engine,
-        );
+        const emergency = await Promise.race([
+          restoreSessionSettings(client, discoverySessionId, discoverySessionBaseline, engine),
+          new Promise((resolve) => {
+            setTimeout(() => resolve({ ok: false, reason: "emergency restore timed out" }), emergencyRestoreMs);
+          }),
+        ]);
         if (!emergency.ok) {
           warnings.push(`discovery emergency restore of opening settings failed: ${emergency.reason}`);
-          if (result) result.warnings = [...warnings];
+          if (result) {
+            result.verified = false;
+            result.models = [];
+            result.warnings = [...warnings];
+          }
+        } else {
+          discoveryOpeningRestored = true;
         }
       } catch (err) {
         warnings.push(`discovery emergency restore failed: ${err?.message || String(err)}`);
-        if (result) result.warnings = [...warnings];
+        if (result) {
+          result.verified = false;
+          result.models = [];
+          result.warnings = [...warnings];
+        }
       }
     }
     let exited = true;
