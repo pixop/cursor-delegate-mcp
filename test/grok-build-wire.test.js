@@ -50,13 +50,16 @@ function answerModel(agent, frame, rows, result) {
   const id = frame.params.value ?? frame.params.modelId;
   const [, model, list] = /^([^[]+)(?:\[(.*)\])?$/.exec(id);
   const refuse = (detail) => agent.fail(frame, -32602, "Invalid params", detail);
+  /** @type {Record<string, string>} */
+  const settings = {};
   if (list !== undefined && !rows) return refuse(`Cannot use this model: ${id}. Available models: grok-4.7-medium, composer-2.5`);
   for (const [name, value] of (list ? list.split(",") : []).map((pair) => pair.split("="))) {
     const row = rows[model]?.[name];
     if (!row) return refuse(`model '${model}' has no setting '${name}'`);
     if (!row.includes(value)) return refuse(`setting '${name}' of model '${model}' has no value '${value}'${name === "context" ? "" : `; the row stays at '${row[0]}'`}`);
+    settings[name] = value;
   }
-  return agent.reply(frame, result(model));
+  return agent.reply(frame, result(model, settings));
 }
 
 const workspace = await mkdtemp(path.join(tmpdir(), "cursor-grok-wire-"));
@@ -72,7 +75,14 @@ const elsewhere = await mkdtemp(path.join(tmpdir(), "cursor-grok-wire-other-"));
 async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, promptMeta, session = SESSION, rows = ROWS, modelFails, reword, bareFails } = {}) {
   const agent = await ScriptedAgent.listen();
   const env = { ...process.env, SCRIPTED_AGENT_PORT: String(agent.port) };
-  const options = (model, effort = "medium") => [modelOption(model), ...(hasEffort ? [effortOption(effort)] : [])];
+  const fastOption = (current = "false") => ({
+    id: "fast", currentValue: current, options: [{ value: "true" }, { value: "false" }],
+  });
+  const options = (model, effort = "medium", fast = "false") => [
+    modelOption(model),
+    ...(hasEffort ? [effortOption(effort)] : []),
+    fastOption(fast),
+  ];
   const reworded = (frame) => reword !== undefined && /\[/.test(frame.params.value ?? frame.params.modelId);
   agent.onFrame = (frame) => {
     switch (frame.method) {
@@ -92,9 +102,16 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
           if (modelFails) return agent.fail(frame, modelFails.code, modelFails.message, modelFails.data);
           if (reworded(frame)) return agent.fail(frame, -32602, "Invalid params", reword);
           if (bareFails) return agent.fail(frame, bareFails.code, bareFails.message, bareFails.data);
-          return answerModel(agent, frame, rows, (model) => ({ configOptions: options(model) }));
+          return answerModel(agent, frame, rows, (model, settings) => ({
+            configOptions: options(model, settings.reasoning_effort ?? "medium", settings.fast ?? "false"),
+          }));
         }
-        if (hasEffort && frame.params.configId === "reasoning_effort") return agent.reply(frame, { configOptions: options(MODEL, echoEffort ?? frame.params.value) });
+        if (frame.params.configId === "fast") {
+          return agent.reply(frame, { configOptions: options(MODEL, echoEffort ?? "medium", frame.params.value) });
+        }
+        if (hasEffort && frame.params.configId === "reasoning_effort") {
+          return agent.reply(frame, { configOptions: options(MODEL, echoEffort ?? frame.params.value, "false") });
+        }
         return agent.fail(frame, -32602, "Invalid params", `unknown config option: ${frame.params.configId}`);
       case "session/prompt":
         return onPrompt(agent, () => agent.reply(frame, { stopReason: "end_turn", ...(promptMeta ? { _meta: promptMeta } : {}) }));
@@ -163,14 +180,14 @@ test("a session opens and resumes with always-approve", async () => {
 test("effort is checked against the options the selected model reports, then set", async () => {
   const { out, received } = await delegate({ effort: "high" }, say("done"), { hasEffort: true });
   assert.deepEqual(optionsSet(received), [["reasoning_effort", "high"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "high" });
+  assert.equal(out.effectiveEffort, "high");
 });
 
 test("effort a model lists no option for goes in the model id", async () => {
   const { out, received } = await delegate({ model: "grok-4.7", effort: "medium" }, say("done"));
   assert.equal(out.result, "done");
   assert.deepEqual(models(received), ["grok-4.7[reasoning_effort=medium,fast=false]"]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "medium" });
+  assert.equal(out.effectiveEffort, "medium");
 });
 
 test("effort the account or the model does not offer fails before the prompt, in the agent's words", async () => {
@@ -191,26 +208,17 @@ test("fast and context go in the model id when named", async () => {
   assert.deepEqual(models(received), ["grok-4.7[fast=false,context=256k]"]);
 });
 
-test("a fast tier or context size the account does not offer is left out with a warning", async () => {
-  const { out, received } = await delegate({ model: "grok-4.7", effort: "medium", fast: true, context: "1m" }, say("done"));
-  assert.equal(out.result, "done");
-  assert.deepEqual(models(received), [
-    "grok-4.7[reasoning_effort=medium,fast=true,context=1m]",
-    "grok-4.7[reasoning_effort=medium,context=1m]",
-    "grok-4.7[reasoning_effort=medium]",
-  ]);
-  assert.deepEqual(out.protocolWarnings, [
-    "fast true was not applied: setting 'fast' of model 'grok-4.7' has no value 'true'; the row stays at 'false'",
-    "context 1m was not applied: setting 'context' of model 'grok-4.7' has no value '1m'",
-  ]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "medium" });
+test("a fast tier the account does not offer is rejected before the prompt", async () => {
+  const { error, received } = await delegate({ model: "grok-4.7", effort: "medium", fast: true, context: "1m" }, say("done"));
+  assert.equal(error.reason, "invalid-fast-tier");
+  assert.deepEqual(sent(received, "session/prompt"), []);
 });
 
 test("fast goes in the model id beside an effort set through the model's own option", async () => {
   const { out, received } = await delegate({ effort: "high", fast: false }, say("done"), { hasEffort: true });
   assert.deepEqual(models(received), [MODEL, `${MODEL}[fast=false]`]);
   assert.deepEqual(optionsSet(received), [["reasoning_effort", "high"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "high" });
+  assert.equal(out.effectiveEffort, "high");
   const at = (match) => received.findIndex(match);
   assert.ok(at((f) => f.params?.value === `${MODEL}[fast=false]`) < at((f) => f.params?.configId === "reasoning_effort"), "the model id goes first");
 });
@@ -226,7 +234,7 @@ test("the effort in force is read again after the model id is sent", async () =>
   const opened = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL), effortOption("high")] };
   const { out, received } = await delegate({}, say("done"), { session: opened, hasEffort: true });
   assert.deepEqual(optionsSet(received), []);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "medium" });
+  assert.equal(out.effectiveEffort, "medium");
 });
 
 test("a set_model failure that is not a refused parameter fails the delegation", async () => {
@@ -237,16 +245,13 @@ test("a set_model failure that is not a refused parameter fails the delegation",
   assert.notEqual(withEffort.error.reason, "effort-options-unavailable");
 });
 
-test("an agent that takes no settings in a model id runs the plain model, with a warning for what was asked", async () => {
+test("an agent that takes no settings in a model id runs the plain model at standard tier", async () => {
   const plain = await delegate({ model: "grok-4.7" }, say("done"), { rows: null });
   assert.equal(plain.out.result, "done");
   assert.equal(plain.out.protocolWarnings, undefined);
   const asked = await delegate({ fast: true, context: "256k" }, say("done"), { rows: null });
-  assert.equal(asked.out.result, "done");
-  assert.deepEqual(models(asked.received), [`${MODEL}[fast=true,context=256k]`, MODEL]);
-  assert.equal(asked.out.protocolWarnings.length, 2);
-  assert.match(asked.out.protocolWarnings[0], /^fast true was not applied: Cannot use this model/);
-  assert.match(asked.out.protocolWarnings[1], /^context 256k was not applied: Cannot use this model/);
+  assert.equal(asked.error.reason, "invalid-fast-tier");
+  assert.deepEqual(sent(asked.received, "session/prompt"), []);
 });
 
 test("effort fails before the prompt on an agent that takes no settings in a model id", async () => {
@@ -333,7 +338,7 @@ test("the prompt reply's usage is reported, and its model when it differs from t
   const same = await delegate({}, say("done"), { promptMeta: { modelId: MODEL, usage: USAGE } });
   assert.equal(z.object(delegateOutputShape).strict().safeParse(same.out).success, true);
   assert.deepEqual(same.out.usage, { inputTokens: 47653, outputTokens: 364, totalTokens: 48017, cachedReadTokens: 32000, cacheCreationTokens: 0, reasoningTokens: 0 });
-  assert.equal(same.out.effectiveModel, undefined);
+  assert.equal(same.out.effectiveModel, MODEL);
   const other = await delegate({}, say("done"), { promptMeta: { modelId: "grok-4.7", usage: USAGE } });
   assert.equal(other.out.effectiveModel, "grok-4.7");
 });
@@ -374,7 +379,7 @@ test("with no model named, grok-4.7 is selected where the account has it", async
   const onComposer = { ...SESSION, models: { ...SESSION.models, currentModelId: MODEL }, configOptions: [modelOption(MODEL)] };
   const { out, received } = await delegate({ model: undefined }, say("done"), { session: onComposer });
   assert.deepEqual(models(received), ["grok-4.7[fast=false]"]);
-  assert.equal(out.effectiveModel, undefined);
+  assert.equal(out.effectiveModel, "grok-4.7");
 });
 
 test("with no model named, a resume keeps the model the session ran on and names it", async () => {
@@ -424,7 +429,7 @@ test("effort on a session that opened on the model uses the options it opened wi
   const { out, received } = await delegate({ effort: "high" }, say("done"), { session: opened, hasEffort: true });
   assert.deepEqual(models(received), [`${MODEL}[fast=false]`]);
   assert.deepEqual(optionsSet(received), [["reasoning_effort", "high"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "high" });
+  assert.equal(out.effectiveEffort, "high");
 });
 
 test("a resume folder reported with the win32 long-path prefix is the workspace", { skip: process.platform !== "win32" }, async () => {
@@ -453,12 +458,12 @@ test("a refusal naming a setting the bridge did not send fails the delegation af
   assert.deepEqual(sent(received, "session/prompt"), []);
 });
 
-test("settings refused in words the bridge does not know are left out once the bare id is accepted", async () => {
+test("settings refused in words the bridge does not know fail closed when the caller asked for them", async () => {
   const reword = "this plan has no fast tier";
-  const { out, received } = await delegate({ fast: true }, say("done"), { reword });
-  assert.equal(out.result, "done");
+  const { error, received } = await delegate({ fast: true }, say("done"), { reword });
+  assert.equal(error.reason, "invalid-fast-tier");
   assert.deepEqual(models(received), [`${MODEL}[fast=true]`, MODEL]);
-  assert.deepEqual(out.protocolWarnings, [`fast true was not applied: ${reword}`]);
+  assert.deepEqual(sent(received, "session/prompt"), []);
   const unasked = await delegate({}, say("done"), { reword });
   assert.equal(unasked.out.protocolWarnings, undefined);
   const effort = await delegate({ effort: "high" }, say("done"), { reword });
@@ -489,13 +494,13 @@ test("the effort in force is reported after a model switch that named none", asy
   const { out, received } = await delegate({}, say("done"), { hasEffort: true });
   assert.deepEqual(models(received), [`${MODEL}[fast=false]`]);
   assert.deepEqual(optionsSet(received), []);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "medium" });
+  assert.equal(out.effectiveEffort, "medium");
 });
 
-test("an effort the model accepts and then reports otherwise comes back with a warning", async () => {
-  const { out } = await delegate({ effort: "high" }, say("done"), { hasEffort: true, echoEffort: "low" });
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "low" });
-  assert.deepEqual(out.protocolWarnings, ["effort high was not applied: the model reports low"]);
+test("an effort the model accepts and then reports otherwise is rejected before the prompt", async () => {
+  const { error, received } = await delegate({ effort: "high" }, say("done"), { hasEffort: true, echoEffort: "low" });
+  assert.equal(error.reason, "invalid-effort");
+  assert.deepEqual(sent(received, "session/prompt"), []);
 });
 
 test("the text beside a question is what the agent said right before it, not an earlier tool's preamble or the plan", async () => {

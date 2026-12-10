@@ -1316,9 +1316,22 @@ test("delegate tool call survives malformed ACP plan frames end-to-end", async (
   const { EventEmitter } = await import("node:events");
   const clientFactory = () => {
     const acp = new EventEmitter();
+    const model = "composer-2.5";
+    acp.sessionModels = { currentModelId: model };
+    acp.configOptions = [
+      { id: "model", currentValue: model },
+      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    ];
     acp.start = async () => {};
     acp.initialize = async () => {};
-    acp.newSession = async () => ({ sessionId: "sess-malformed" });
+    acp.newSession = async () => {
+      acp.sessionModels = { currentModelId: model };
+      acp.configOptions = [
+        { id: "model", currentValue: model },
+        { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+      ];
+      return { sessionId: "sess-malformed" };
+    };
     acp.setModel = async () => {};
     acp.setConfigOption = async () => {};
     acp.setMode = async () => {};

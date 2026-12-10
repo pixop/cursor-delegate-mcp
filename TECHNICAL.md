@@ -8,6 +8,13 @@ MCP host (orchestrator) → MCP `delegate` tool → this bridge → **Grok Build
 
 The bridge auto-approves every permission request and returns named fields (`sessionId`, `filesReportedByEditTools`, optional `todos`) instead of scraping stdout.
 
+### Native module exports
+
+Downstream orchestrators may import `runDelegate` and `discoverCapabilities({ readOnly: true })`
+directly from `src/delegate.js` without starting the MCP server. Capability discovery uses a
+disposable workspace, never calls `session/prompt`, and shares the same pre-prompt model, effort,
+and fast-tier checks as delegation. Verification of billing or provider usage is out of scope.
+
 ## `delegate` tool
 
 Input fields are described in the tool schema. Result fields and failure reasons:

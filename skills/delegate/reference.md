@@ -16,8 +16,11 @@ model the session ran on. `effectiveModel` names it when it is not `grok-4.7`. `
 `effort` is matched exactly against the levels the model offers this account. Values are
 case-sensitive and differ per model and plan; some models have none. `fast` defaults to `false`,
 the standard tier. `context` is the model's size label or a token count; do not pass it
-speculatively. A fast tier or context size that is not on offer is left out with a
-`protocolWarnings` entry and the run goes on; an effort that is not on offer fails.
+speculatively. Unsupported `fast` or `effort` values fail before the prompt; unrequested
+`context` sizes that are not on offer may still surface in `protocolWarnings` only.
+
+Programmatic importers can call `discoverCapabilities({ readOnly: true })` from `src/delegate.js`
+to list verified models and efforts without starting the MCP server or running a prompt.
 
 `ask` runs no shell command and writes no file. `plan` refuses the write tool outside plan
 files, while shell commands still run and can change files. Every session starts with
@@ -39,8 +42,9 @@ arrive unreadable on the agent side. Skipped files are reported in `protocolWarn
 | `filesReportedByEditTools` | Files the agent's edit tools reported. Absent when none did, which does not mean nothing changed: shell edits leave no record. `git status` and the diff are authoritative. |
 | `questions` | The agent's questions when it stopped to ask: `{question, options, multiSelect?}[]`, an option's description after a dash. The turn ended before the work; edits made earlier stay on disk. Answer by resuming with the same `mode` and the answers in `spec`; you are not limited to the options. A question asked in prose is in `result`. |
 | `todoProgress` / `todos` | `agent` mode only: `{total, completed, inProgress, pending}` when the agent tracked todos. `todos` lists the items, `{content, priority, status}`, only when `completed < total`. Both absent is the normal case and means nothing. |
-| `effectiveModel` | The model that ran, only when it differs from `model`, or from `grok-4.7` when `model` was omitted. |
-| `effectiveEffort` | The effort level in force when the prompt went out, as the agent reported or accepted it, keyed by option id: `{"reasoning_effort": "high"}`. Absent when the model lists no effort option and none was set; never read absence as a level. |
+| `effectiveModel` | The model verified immediately before the prompt. Post-prompt metadata that contradicts it is surfaced as a substitution warning. |
+| `effectiveFast` | Boolean fast tier verified before the prompt (`false` is explicit, not omitted). |
+| `effectiveEffort` | MCP JSON: keyed effort map as before. Direct `runDelegate` imports also expose a scalar string on `effectiveEffort` plus optional `effectiveEffortDetails` for multi-control models. |
 | `usage` | Token counts for this turn: `inputTokens`, `outputTokens`, `totalTokens`, `cachedReadTokens`, `cacheCreationTokens`, `reasoningTokens`. |
 | `cancelRequested` | A cancel was issued mid-run. Tells a clean finish from one where the agent ignored the cancel. |
 | `protocolWarnings` | Non-fatal diagnostics: dropped or sanitized fields, a failed resume, a fast tier or context size that was not applied, an effort the model reported otherwise, skipped `contextFiles`, background tasks stopped with the agent at the end of the turn, an agent stop the bridge could not confirm. Read it whenever present. |
@@ -54,6 +58,7 @@ Errors come back as `delegate failed [<reason>]: …`.
 | `invalid-spec`, `invalid-workspace` | Fix the argument; nothing was spawned. |
 | `unknown-model` | The agent does not offer `model`, or the id carries settings in brackets; the message names the ids on offer. Fix `model`. |
 | `invalid-effort` | No prompt was sent. With `Accepted: [...]`, retry the named session with the complete original `spec` and a listed value. Otherwise the message says why, in the agent's words when it refused the level: omit `effort` or pass the level it names. |
+| `invalid-fast-tier` | No prompt was sent. The requested fast tier was not verified at standard tier; retry with `fast: false` or a model that exposes the tier. |
 | `effort-options-unavailable` | No prompt was sent. Retry the named session once with the complete original `spec`; if it repeats, run `doctor` and report it rather than guessing a value. |
 | `resume-workspace-mismatch` | The session belongs to another folder and nothing ran. Resume it with the `workspace` the message names, or omit `resumeSessionId` to start fresh; when that folder no longer exists, start fresh. |
 | `resume-failed` | The session could not be loaded and nothing was started. Retry, or omit `resumeSessionId` to start fresh. (A session the agent does not have is not this: it starts fresh with a `protocolWarnings` entry.) |

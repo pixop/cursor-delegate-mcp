@@ -50,6 +50,7 @@ Your agent writes the brief, Grok edits the files, and your agent reads the diff
 - 🔋 **Runs on Grok's usage pool** — Grok models draw from your **Grok plan's weekly usage** ([plans and usage](https://docs.x.ai/x-subscription/usage-limits)), separate from your host's chat quota.
 - 🤝 **Native plugins** — install into Claude Code, ChatGPT/Codex, Google Antigravity, or GitHub Copilot CLI and just say *"ask Grok"* or *"delegate this to Grok"*. The shared skill teaches your agent to write the brief and review the result.
 - 🩺 **Self-diagnosing** — a `doctor` tool that tells you exactly what's missing if setup isn't right.
+- 🔍 **Orchestrator-native discovery** — `discoverCapabilities({ readOnly: true })` ships beside `runDelegate` in `src/delegate.js` for programmatic model and effort admission without MCP or billed prompts.
 - 🔌 **Portable** — plain stdio MCP, so it runs anywhere: VS Code, JetBrains, Windsurf, Visual Studio, OpenCode, Antigravity, and more.
 
 `workspace` is the agent's working directory, not a limit, and the CLI narrows what `ask` and `plan` may do — [Security](SECURITY.md) and the [delegate reference](skills/delegate/reference.md) spell out what the bridge enforces and what it reports back.

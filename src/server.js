@@ -24,6 +24,19 @@ const SERVER_ICONS = [
 ];
 const SERVER_INFO = mcpServerInfo(VERSION, SERVER_ICONS);
 
+function delegateResultForMcp(out) {
+  const mcpOut = { ...out };
+  if (typeof mcpOut.effectiveEffort === "string") {
+    const scalar = mcpOut.effectiveEffort;
+    mcpOut.effectiveEffort = mcpOut.effectiveEffortDetails ?? { reasoning_effort: scalar };
+    delete mcpOut.effectiveEffortDetails;
+  } else if (mcpOut.effectiveEffortDetails && mcpOut.effectiveEffort === undefined) {
+    mcpOut.effectiveEffort = mcpOut.effectiveEffortDetails;
+    delete mcpOut.effectiveEffortDetails;
+  }
+  return mcpOut;
+}
+
 const nodeMajor = Number(process.versions.node.split(".")[0]);
 if (nodeMajor < 20) {
   console.error(`${bridgeMcpName()} requires Node 20+ (found ${process.versions.node})`);
@@ -76,7 +89,7 @@ export const delegateInputSchema = z.object({
   resumeSessionId: z.string().trim().optional().describe("Continue an existing ACP session. When delegate ran as an MCP task, its server-side task id works too."),
   workspace: z.string().trim().min(1, "workspace must not be blank").describe("The agent's working directory, not a limit. Smallest directory holding the task's files; with no such directory the project root is the floor. Must already exist; never create one for the call."),
   model: z.string().trim().min(1, "model must be a non-empty string").optional().describe(`Bare ACP family id, version included, such as ${DEFAULT_MODEL}. Omitted, a new session runs ${DEFAULT_MODEL} where the account has it and a resume keeps the session's model. The ids on offer depend on the account; doctor deep:true lists them.`),
-  fast: z.boolean().default(false).describe("Fast tier; higher cost — only when the user asks. Where the model or the account has none, the run goes on and protocolWarnings says so."),
+  fast: z.boolean().default(false).describe("Fast tier; higher cost — only when the user asks explicitly. Unverified or unsupported tiers fail the run before the prompt instead of continuing with a warning."),
   // Open string: a model's values are known only once it is selected, then validated live.
   effort: z.string().trim().min(1).optional().describe("Exact reasoning-effort value for the selected model. Levels depend on the model and the account; one that is not on offer fails before the prompt. Pass only when the user asks for Grok effort — the host's own reasoning setting is unrelated."),
   context: z.string().trim().min(1).optional().describe("Context window size as the model's label or a token count, such as 500k or 256000. Do not pass speculatively. Handled like fast when not on offer."),
@@ -154,7 +167,7 @@ export async function runDelegateTool({
       },
     });
     if (handle?.cancelRequested) out.cancelRequested = true;
-    return { content: [{ type: "text", text: JSON.stringify(out) }] };
+    return { content: [{ type: "text", text: JSON.stringify(delegateResultForMcp(out)) }] };
   } catch (err) {
     return {
       // The reason up front, so the caller need not parse prose to tell a timeout from a bad argument.

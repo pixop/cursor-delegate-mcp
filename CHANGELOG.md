@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-10
+
+### Added
+
+- `discoverCapabilities({ readOnly: true })` and `runDelegate` are exported together from
+  `src/delegate.js` for direct orchestrator imports. Read-only discovery probes offered model ids
+  plus verified standard tier and effort support without `session/prompt`, using a temporary
+  workspace and bounded teardown.
+- Pre-prompt verification for requested model, reasoning effort, and fast tier on both Cursor
+  (bare model plus separate `fast` option) and Grok Build (inline model settings). Native results
+  include `effectiveModel`, boolean `effectiveFast`, scalar `effectiveEffort` for programmatic
+  callers, and `effectiveEffortDetails` for keyed MCP compatibility.
+
+### Changed
+
+- Unsupported or unconfirmed model, effort, or fast settings fail before the first prompt instead
+  of continuing with `protocolWarnings`. MCP tool output still maps scalar effort into the keyed
+  `effectiveEffort` object existing clients expect.
+
+## [4.1.0] - 2026-12-02
+
 ### Added
 
 - `delegate_start` and `delegate_poll` remain available for hosts with short MCP request deadlines
@@ -15,8 +36,6 @@ All notable changes to this project are documented here. The format follows
   explicitly; `grok-delegate-mcp` and the Claude plugin entrypoint set `DELEGATE_ENGINE=grok`.
 - `CURSOR_DELEGATE_TRANSCRIPT`, `CURSOR_DELEGATE_HANDSHAKE_MS`, and `CURSOR_DELEGATE_HARD_CAP_MS`
   are accepted as aliases of the `GROK_DELEGATE_*` names.
-
-## [4.1.0] - 2026-12-02
 
 ### Changed
 

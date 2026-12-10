@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { z } from "zod";
 import { AcpClient } from "../src/acp-client.js";
 import { isChildAlive } from "../src/proc.js";
-import { runDelegate as rawRunDelegate } from "../src/delegate.js";
+import { runDelegate as rawRunDelegate, DEFAULT_MODEL } from "../src/delegate.js";
 import { resolveWorkspacePath } from "../src/checkpoint.js";
 import { delegateOutputShape } from "./output-shapes.js";
 
@@ -29,9 +29,19 @@ const runDelegate = async (opts) => {
 // adding a method to AcpClient means editing one place, not every stub.
 function stubClient(sessionId = "sess") {
   const client = new EventEmitter();
+  const modelOpts = [
+    { id: "model", currentValue: DEFAULT_MODEL },
+    { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+  ];
+  client.sessionModels = { currentModelId: DEFAULT_MODEL };
+  client.configOptions = modelOpts;
   client.start = async () => {};
   client.initialize = async () => {};
-  client.newSession = async () => ({ sessionId });
+  client.newSession = async () => {
+    client.sessionModels = { currentModelId: DEFAULT_MODEL };
+    client.configOptions = modelOpts;
+    return { sessionId };
+  };
   client.setModel = async () => {};
   client.setConfigOption = async () => {};
   client.setMode = async () => {};
@@ -162,6 +172,23 @@ test("a stale non-terminal update for a finished tool call keeps the final messa
 function promptMetaFactory(meta) {
   return () => {
     const client = stubClient("sess-model");
+    const baseOpts = [
+      { id: "model", currentValue: "composer-2.5", options: [{ value: "composer-2.5" }] },
+      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    ];
+    client.newSession = async () => {
+      client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+      client.configOptions = baseOpts;
+      return { sessionId: "sess-model" };
+    };
+    client.setConfigOption = async (_sid, configId, value) => {
+      if (configId === "model" && typeof value === "string" && /fast=false/.test(value)) {
+        client.configOptions = baseOpts.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
+      } else if (configId === "fast") {
+        client.configOptions = baseOpts.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+      }
+      return { configOptions: client.configOptions };
+    };
     client.prompt = async () => {
       client.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { text: "ok" } } });
       return { stopReason: "end_turn", ...(meta === undefined ? {} : { _meta: meta }) };
@@ -178,18 +205,19 @@ test("runDelegate reports effectiveModel when the agent serves a different model
   assert.equal(out.effectiveModel, "grok-4.7");
 });
 
-test("runDelegate omits effectiveModel when the agent confirms the requested model", async () => {
+test("runDelegate reports the verified model even when it matches the request", async () => {
   const out = await runDelegate({
     spec: "task", model: "composer-2.5", workspace: process.cwd(),
     clientFactory: promptMetaFactory({ modelId: "composer-2.5" }),
   });
-  assert.equal(out.effectiveModel, undefined);
+  assert.equal(out.effectiveModel, "composer-2.5");
+  assert.equal(out.effectiveFast, false);
 });
 
 for (const [label, meta] of [["no _meta", undefined], ["no model", {}], ["a model id that is not a string", { modelId: 7 }], ["an empty model id", { modelId: "" }]]) {
-  test(`runDelegate omits effectiveModel when the prompt reply carries ${label}`, async () => {
+  test(`runDelegate keeps the verified model when the prompt reply carries ${label}`, async () => {
     const out = await runDelegate({ spec: "task", workspace: process.cwd(), clientFactory: promptMetaFactory(meta) });
-    assert.equal(out.effectiveModel, undefined);
+    assert.equal(out.effectiveModel, "composer-2.5");
     assert.equal(out.usage, undefined);
   });
 }
@@ -231,16 +259,36 @@ test("runDelegate omits filesReportedByEditTools in plan mode when no diff event
 function openedOnFactory(sessionId, currentModelId, availableIds, onSetModel, noModelOption = false) {
   return () => {
     const client = stubClient(sessionId);
+    const baseOpts = (model) => [
+      { id: "model", currentValue: model, options: availableIds.map((id) => ({ value: id })) },
+      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    ];
     client.newSession = async () => {
       client.sessionModels = { currentModelId, availableModels: availableIds.map((modelId) => ({ modelId })) };
+      client.configOptions = baseOpts(currentModelId);
       return { sessionId };
     };
     client.setConfigOption = async (_sid, configId, value) => {
       if (noModelOption) throw rpcError(-32602, `Invalid params: unknown config option: ${configId}`);
-      if (configId === "model") onSetModel(value);
-      return {};
+      if (configId === "model") {
+        onSetModel(value);
+        const bare = String(value).split("[")[0];
+        client.sessionModels = { currentModelId: bare, availableModels: availableIds.map((modelId) => ({ modelId })) };
+        client.configOptions = baseOpts(bare);
+      }
+      if (configId === "fast") {
+        client.configOptions = baseOpts(client.sessionModels?.currentModelId || currentModelId).map((o) => (
+          o.id === "fast" ? { ...o, currentValue: String(value) } : o
+        ));
+      }
+      return { configOptions: client.configOptions };
     };
-    client.setModel = async (_sid, modelId) => { onSetModel(`set_model ${modelId}`); };
+    client.setModel = async (_sid, modelId) => {
+      onSetModel(`set_model ${modelId}`);
+      const bare = String(modelId).split("[")[0];
+      client.sessionModels = { currentModelId: bare, availableModels: availableIds.map((modelId) => ({ modelId })) };
+      client.configOptions = baseOpts(bare);
+    };
     return client;
   };
 }
@@ -365,13 +413,25 @@ const GROK_47_OPTIONS = [
   { id: "fast", options: vals("true", "false") },
 ];
 
-function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model config option", invalid = [], options = GPT_OPTIONS, noOptions = false, opensWith }) {
+function cloneOptions(options) {
+  return (Array.isArray(options) ? options : []).map((o) => ({
+    ...o,
+    ...(Array.isArray(o.options) ? { options: o.options.map((x) => ({ ...x })) } : {}),
+  }));
+}
+
+function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model config option", invalid = [], options = GPT_OPTIONS, noOptions = false, opensWith, opensOn }) {
   return () => {
     const client = stubClient("sess-cfg");
+    let current = cloneOptions(options);
     if (opensWith) {
       client.newSession = async () => {
-        client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
-        client.configOptions = opensWith;
+        const modelOpt = opensWith.find((o) => o.id === "model");
+        const bare = opensOn
+          ?? (typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.split("[")[0] : DEFAULT_MODEL);
+        client.sessionModels = { currentModelId: bare, availableModels: [{ modelId: bare }] };
+        client.configOptions = cloneOptions(opensWith);
+        current = cloneOptions(opensWith);
         return { sessionId: "sess-cfg" };
       };
     }
@@ -379,7 +439,18 @@ function configFactory({ onSet, onPrompt, refuse = [], refusal = "Unknown model 
       if (refuse.includes(configId)) throw rpcError(-32602, `Invalid params: ${refusal}: ${configId}`);
       if (invalid.includes(configId)) throw rpcError(-32602, `Invalid params: Invalid value for ${configId}: ${value}`);
       onSet?.(configId, value);
-      return noOptions ? undefined : { configOptions: options };
+      if (configId === "model" && typeof value === "string") {
+        const bare = value.split("[")[0];
+        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: bare } : o));
+        if (/fast=false/.test(value)) {
+          current = current.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
+        }
+        client.sessionModels = { ...(client.sessionModels || {}), currentModelId: bare };
+      } else {
+        current = current.map((o) => (o.id === configId ? { ...o, currentValue: String(value) } : o));
+      }
+      client.configOptions = current;
+      return noOptions ? undefined : { configOptions: current };
     };
     client.prompt = async () => {
       onPrompt?.();
@@ -405,6 +476,7 @@ test("runDelegate writes no option when the caller omits them, and only re-reads
     clientFactory: configFactory({
       onSet: (id) => seen.push(id),
       opensWith: GROK_47_OPTIONS,
+      opensOn: "composer-2.5",
     }),
   });
   assert.deepEqual(seen, ["model"]);
@@ -426,9 +498,16 @@ for (const [label, model, effort, options, id] of [
     const seen = [];
     const out = await runDelegate({
       spec: "task", model, effort, workspace: process.cwd(),
-      clientFactory: configFactory({ options, onSet: (cid, v) => seen.push([cid, v]) }),
+      clientFactory: configFactory({
+        options,
+        opensWith: model === "grok-4.7" ? options : undefined,
+        onSet: (cid, v) => seen.push([cid, v]),
+      }),
     });
-    assert.deepEqual(seen, [["model", model], ["model", `${model}[fast=false]`], [id, effort]]);
+    const expected = model === "grok-4.7"
+      ? [["model", "grok-4.7[fast=false]"], [id, effort]]
+      : [["model", model], ["model", `${model}[fast=false]`], [id, effort]];
+    assert.deepEqual(seen, expected);
     assert.equal(out.stopReason, undefined);
   });
 }
@@ -524,17 +603,27 @@ test("runDelegate sends exact boolean effort to a boolean-only thinking option",
 function effortReportFactory({ openedOn, opensWith, options, bare = [], refuse = [], onSet }) {
   return () => {
     const client = stubClient("sess-eff");
-    let current = options;
+    let current = cloneOptions(options);
     client.newSession = async () => {
       // No model list: validation is not under test, and an empty list skips it.
       client.sessionModels = { currentModelId: openedOn, availableModels: [] };
-      client.configOptions = opensWith;
+      client.configOptions = cloneOptions(opensWith);
       return { sessionId: "sess-eff" };
     };
     client.setConfigOption = async (_sid, configId, value) => {
       if (refuse.includes(configId)) throw rpcError(-32602, `Invalid params: Unknown model config option: ${configId}`);
       onSet?.(configId, value);
-      current = current.map((o) => (o.id === configId ? { ...o, currentValue: String(value) } : o));
+      if (configId === "model" && typeof value === "string") {
+        const bareModel = value.split("[")[0];
+        client.sessionModels = { ...(client.sessionModels || {}), currentModelId: bareModel };
+        if (/fast=false/.test(value)) {
+          current = current.map((o) => (o.id === "fast" ? { ...o, currentValue: "false" } : o));
+        }
+        current = current.map((o) => (o.id === "model" ? { ...o, currentValue: bareModel } : o));
+      } else {
+        current = current.map((o) => (o.id === configId ? { ...o, currentValue: String(value) } : o));
+      }
+      client.configOptions = current;
       return bare.includes(configId) ? {} : { configOptions: current };
     };
     return client;
@@ -552,7 +641,8 @@ test("runDelegate reports the saved effort when effort is omitted, as the model 
     }),
   });
   assert.deepEqual(seen, [["model", "grok-4.7[fast=false]"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "high" });
+  assert.equal(out.effectiveEffort, "high");
+  assert.deepEqual(out.effectiveEffortDetails, { reasoning_effort: "high" });
 });
 
 test("runDelegate reports the effort value the agent echoes after setting it", async () => {
@@ -565,19 +655,28 @@ test("runDelegate reports the effort value the agent echoes after setting it", a
     }),
   });
   assert.deepEqual(seen, [["model", "grok-4.7[fast=false]"], ["reasoning_effort", "xhigh"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "xhigh" });
+  assert.equal(out.effectiveEffort, "xhigh");
 });
 
 // The session opened on high; the effort reply confirmed nothing. Neither the stale high nor the
 // requested xhigh is a fact about the turn.
-test("runDelegate omits effectiveEffort when the effort reply carries no list", async () => {
-  const out = await runDelegate({
-    spec: "task", model: "grok-4.7", effort: "xhigh", workspace: process.cwd(),
-    clientFactory: effortReportFactory({
-      openedOn: "grok-4.7", opensWith: GROK_47_OPTIONS, options: GROK_47_OPTIONS, bare: ["reasoning_effort"],
+test("runDelegate rejects before prompting when effort cannot be verified after set", async () => {
+  let prompts = 0;
+  await assert.rejects(
+    runDelegate({
+      spec: "task", model: "grok-4.7", effort: "xhigh", workspace: process.cwd(),
+      clientFactory: () => {
+        const client = effortReportFactory({
+          openedOn: "grok-4.7", opensWith: GROK_47_OPTIONS, options: GROK_47_OPTIONS, bare: ["reasoning_effort"],
+        })();
+        const prompt = client.prompt?.bind(client);
+        client.prompt = async (...args) => { prompts++; return prompt(...args); };
+        return client;
+      },
     }),
-  });
-  assert.equal(out.effectiveEffort, undefined);
+    (err) => err.reason === "effort-options-unavailable" || err.reason === "invalid-effort",
+  );
+  assert.equal(prompts, 0);
 });
 
 test("runDelegate reports the new model's effort after a model switch, not the opening snapshot's", async () => {
@@ -593,7 +692,7 @@ test("runDelegate reports the new model's effort after a model switch, not the o
     }),
   });
   assert.deepEqual(seen, [["model", "grok-4.7[fast=false]"]]);
-  assert.deepEqual(out.effectiveEffort, { reasoning_effort: "high" }, "composer's low says nothing about grok");
+  assert.equal(out.effectiveEffort, "high", "composer's low says nothing about grok");
 });
 
 // A toggle beside a level: reporting only the level would read "high" for a turn whose thinking
@@ -610,7 +709,7 @@ test("runDelegate reports every recognized effort option with a string value", a
     spec: "task", model: "claude-sonnet-5", workspace: process.cwd(),
     clientFactory: effortReportFactory({ openedOn: "claude-sonnet-5", opensWith: options, options }),
   });
-  assert.deepEqual(out.effectiveEffort, { thinking: "false", effort: "high" });
+  assert.deepEqual(out.effectiveEffortDetails, { thinking: "false", effort: "high" });
 });
 
 test("runDelegate fails separately when a model rejects the effort option it advertised", async () => {
@@ -2064,8 +2163,32 @@ function modelListFactory(availableModels) {
   return () => {
     const client = stubClient("sess-models");
     client.newSession = async () => {
-      if (availableModels !== undefined) client.sessionModels = { availableModels };
+      if (availableModels !== undefined) {
+        client.sessionModels = { availableModels, currentModelId: DEFAULT_MODEL };
+      } else {
+        client.sessionModels = { currentModelId: DEFAULT_MODEL };
+      }
+      client.configOptions = [
+        { id: "model", currentValue: DEFAULT_MODEL },
+        { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+      ];
       return { sessionId: "sess-models" };
+    };
+    client.setConfigOption = async (_sid, configId, value) => {
+      if (configId === "model" && typeof value === "string") {
+        const bare = value.split("[")[0];
+        client.sessionModels = { ...client.sessionModels, currentModelId: bare };
+        client.configOptions = client.configOptions.map((o) => (
+          o.id === "model" ? { ...o, currentValue: bare }
+            : o.id === "fast" && /fast=false/.test(value) ? { ...o, currentValue: "false" }
+              : o
+        ));
+      } else if (configId === "fast") {
+        client.configOptions = client.configOptions.map((o) => (
+          o.id === "fast" ? { ...o, currentValue: String(value) } : o
+        ));
+      }
+      return { configOptions: client.configOptions };
     };
     client.prompt = async () => {
       client.emit("update", { update: { sessionUpdate: "agent_message_chunk", content: { text: "ok" } } });

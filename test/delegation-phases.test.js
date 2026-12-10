@@ -62,6 +62,10 @@ const modelOption = (current) => ({
   id: "model", name: "Model", category: "model", type: "select", currentValue: current,
   options: [{ value: "model-a", name: "model-a" }, { value: "model-b", name: "model-b" }],
 });
+const fastOption = (current = "false") => ({
+  id: "fast", currentValue: current, options: [{ value: "true" }, { value: "false" }],
+});
+const configFor = (model) => [modelOption(model), fastOption("false")];
 const MODELS = { availableModels: [{ modelId: "model-a" }, { modelId: "model-b" }], currentModelId: "model-a" };
 const INITIALIZE = {
   protocolVersion: 1,
@@ -205,7 +209,17 @@ async function runCase(c) {
   agent.onFrame = (frame) => {
     switch (frame.method) {
       case "initialize": return agent.reply(frame, INITIALIZE);
-      case "session/new": return held("session/new", frame, { sessionId: sid, models: MODELS, configOptions: [modelOption("model-a")] });
+      case "session/new": return held("session/new", frame, { sessionId: sid, models: MODELS, configOptions: configFor("model-a") });
+      case "session/set_config_option": {
+        if (frame.params?.configId === "model") {
+          const bare = String(frame.params.value).split("[")[0];
+          return agent.reply(frame, { configOptions: configFor(bare) });
+        }
+        if (frame.params?.configId === "fast") {
+          return agent.reply(frame, { configOptions: configFor("model-b").map((o) => (o.id === "fast" ? { ...o, currentValue: String(frame.params.value) } : o)) });
+        }
+        return agent.fail(frame, -32602, "Invalid params", `unknown config option: ${frame.params.configId}`);
+      }
       case "session/set_model": return agent.reply(frame, {});
       case "session/set_mode":
         return held("set_mode", frame, {}).then(() => {
