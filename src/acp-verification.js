@@ -342,7 +342,7 @@ export function assertVerifiedPrePrompt(client, options, expected) {
       .find((o) => o?.id === "model")?.currentValue;
     const inId = expected.effortInline === true && inlineEffortMatches(paramId, expected.effort);
     if (!inId) verifyRequestedEffort(options, effectiveModel, expected.effort);
-    else assertEffortReadbackConsistent(options, expected.effort);
+    assertEffortReadbackConsistent(options, expected.effort);
   }
   const { scalar, map } = effectiveEffortProjection(
     options,
@@ -459,6 +459,19 @@ async function confirmStandardTier(client, sessionId, modelId, engine, options) 
     return next;
   }
   const fastRes = await applyFastSeparate(client, sessionId, false);
+  if (fastRes.inlineFallback) {
+    const tier = await selectModelInline(
+      client,
+      sessionId,
+      modelId,
+      [{ name: "fast", value: "false", arg: "fast", asked: false }],
+      true,
+    );
+    if (tier.refused?.length) {
+      throw makeError("invalid-fast-tier", tier.refused.join("; "));
+    }
+    return tier.options ?? options;
+  }
   return fastRes.options ?? options;
 }
 
@@ -468,6 +481,7 @@ async function confirmStandardTier(client, sessionId, modelId, engine, options) 
  * @param {string} modelId
  */
 function assertObservedModelIs(client, options, modelId) {
+  assertModelReadbackConsistent(client, options);
   const observed = readObservedModel(client, options);
   assertModelMatchesRequest(observed, modelId);
 }
@@ -481,6 +495,7 @@ function verifyInlineSettingsReadback(model, settings, options) {
       if (!inlineEffortMatches(paramId, s.value)) {
         verifyRequestedEffort(options, bareModelId(model), s.value);
       }
+      assertEffortReadbackConsistent(options, s.value);
     } else if (s.name === "fast") {
       verifyFastTier(options, s.value === "true");
     }
@@ -538,14 +553,46 @@ export async function restoreSessionSettings(client, sessionId, snapshot, engine
       );
       if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
       options = tier.options ?? options;
-      verifyFastTier(options, wantFast === "true");
+      try {
+        verifyFastTier(options, wantFast === "true");
+      } catch (err) {
+        return { ok: false, reason: err?.message || String(err) };
+      }
     } else if (hasFastOption(options)) {
       const fastRes = await applyFastSeparate(client, sessionId, wantFast === "true");
-      if (fastRes.inlineFallback) return { ok: false, reason: "fast option missing during restore" };
-      options = fastRes.options ?? options;
-      verifyFastTier(options, wantFast === "true");
+      if (fastRes.inlineFallback) {
+        const tier = await selectModelInline(
+          client,
+          sessionId,
+          snapshot.model,
+          [{ name: "fast", value: wantFast, arg: "fast", asked: false }],
+          true,
+        );
+        if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
+        options = tier.options ?? options;
+      } else {
+        options = fastRes.options ?? options;
+      }
+      try {
+        verifyFastTier(options, wantFast === "true");
+      } catch (err) {
+        return { ok: false, reason: err?.message || String(err) };
+      }
     } else {
-      return { ok: false, reason: "baseline fast tier was not observed and cannot be restored" };
+      const tier = await selectModelInline(
+        client,
+        sessionId,
+        snapshot.model,
+        [{ name: "fast", value: wantFast, arg: "fast", asked: false }],
+        true,
+      );
+      if (tier.refused?.length) return { ok: false, reason: tier.refused.join("; ") };
+      options = tier.options ?? options;
+      try {
+        verifyFastTier(options, wantFast === "true");
+      } catch (err) {
+        return { ok: false, reason: err?.message || String(err) };
+      }
     }
   }
   if (snapshot.efforts) {
@@ -651,6 +698,7 @@ export async function probeModelCapabilities(client, sessionId, modelId, engine)
           ], after);
         } else {
           verifyRequestedEffort(after, modelId, level);
+          assertEffortReadbackConsistent(after, level);
         }
         assertObservedModelIs(client, after, modelId);
         out.efforts.push(level);
@@ -669,7 +717,7 @@ export async function probeModelCapabilities(client, sessionId, modelId, engine)
     }
 
     const fastVariant = advertisedFastTrueVariant(options, modelId);
-  if (hasFastOption(options) || engine.inlineSettings) {
+    if (hasFastOption(options) || engine.inlineSettings || fastVariant) {
       try {
         let fastOpts;
         if (engine.inlineSettings && !hasFastOption(options) && fastVariant) {
@@ -684,9 +732,22 @@ export async function probeModelCapabilities(client, sessionId, modelId, engine)
           );
           if (tier.refused?.length) throw makeError("invalid-fast-tier", tier.refused.join("; "));
           fastOpts = tier.options ?? options;
+        } else if (!hasFastOption(options)) {
+          if (fastVariant) {
+            fastOpts = await setModelId(client, sessionId, fastVariant);
+          } else {
+            const tier = await selectModelInline(
+              client,
+              sessionId,
+              modelId,
+              [{ name: "fast", value: "true", arg: "fast", asked: true }],
+              true,
+            );
+            if (tier.refused?.length) throw makeError("invalid-fast-tier", tier.refused.join("; "));
+            fastOpts = tier.options ?? options;
+          }
         } else {
-          const fastRes = await applyFastSeparate(client, sessionId, true);
-          fastOpts = fastRes.options;
+          fastOpts = (await applyFastSeparate(client, sessionId, true)).options;
         }
         if (!fastOpts) throw makeError("invalid-fast-tier", "fast=true left no config options");
         verifyFastTier(fastOpts, true);

@@ -2563,6 +2563,112 @@ test("a cancel before the prompt ends the delegation without waiting on the setu
 });
 
 // The stub sends a frame as runDelegate reads the image attachment, before the prompt goes out.
+test("runDelegate rejects a later setup reply that escalates fast tier after standard was applied", async () => {
+  let prompted = false;
+  await assert.rejects(
+    () => runDelegate({
+      spec: "task", model: "composer-2.5", fast: false, workspace: process.cwd(),
+      clientFactory: () => {
+        const client = stubClient("sess-tier-escalate");
+        const standardOpts = () => [
+          { id: "model", currentValue: modelDisplay("composer-2.5") },
+          { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+        ];
+        client.newSession = async () => {
+          client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+          client.configOptions = standardOpts();
+          return { sessionId: "sess-tier-escalate" };
+        };
+        client.setConfigOption = async (_sid, configId, value) => {
+          if (configId === "fast") {
+            client.configOptions = standardOpts();
+          }
+          return { configOptions: client.configOptions };
+        };
+        client.setMode = async () => {
+          client.configOptions = [
+            { id: "model", currentValue: modelDisplay("composer-2.5", "true") },
+            { id: "fast", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+          ];
+          return { configOptions: client.configOptions };
+        };
+        client.prompt = async () => {
+          prompted = true;
+          return { stopReason: "end_turn" };
+        };
+        return client;
+      },
+    }),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+  assert.equal(prompted, false);
+});
+
+test("runDelegate applies explicit standard tier after a model switch reports saved fast=true", async () => {
+  const out = await runDelegate({
+    spec: "task", model: "composer-2.5", fast: false, workspace: process.cwd(),
+    clientFactory: () => {
+      const client = stubClient("sess-saved-fast");
+      client.newSession = async () => {
+        client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }, { modelId: "gpt-6.2-sol" }] };
+        client.configOptions = [
+          { id: "model", currentValue: modelDisplay("composer-2.5") },
+          { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+        ];
+        return { sessionId: "sess-saved-fast" };
+      };
+      client.setModel = async (_s, modelId) => {
+        const bare = String(modelId).split("[")[0];
+        client.sessionModels = { currentModelId: bare };
+        client.configOptions = [
+          { id: "model", currentValue: modelDisplay(bare, "true") },
+          { id: "fast", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+        ];
+        return { configOptions: client.configOptions, models: client.sessionModels };
+      };
+      return client;
+    },
+  });
+  assert.equal(out.effectiveFast, false);
+});
+
+test("runDelegate rejects contradictory selector and inline effort before prompting", async () => {
+  let prompted = false;
+  await assert.rejects(
+    () => runDelegate({
+      spec: "task", model: "grok-4.7", effort: "high", workspace: process.cwd(),
+      clientFactory: () => {
+        const client = stubClient("sess-effort-split");
+        client.newSession = async () => {
+          client.sessionModels = { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] };
+          client.configOptions = [
+            { id: "model", currentValue: "grok-4.7[reasoning_effort=medium,fast=false]" },
+            { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "high" }, { value: "medium" }] },
+          ];
+          return { sessionId: "sess-effort-split" };
+        };
+        client.setModel = async () => ({ configOptions: client.configOptions, models: client.sessionModels });
+        client.setConfigOption = async (_sid, configId, value) => {
+          if (configId === "reasoning_effort") {
+            client.configOptions = [
+              { id: "model", currentValue: "grok-4.7[reasoning_effort=medium,fast=false]" },
+              { id: "reasoning_effort", category: "thought_level", currentValue: String(value), options: [{ value: "high" }, { value: "medium" }] },
+            ];
+          }
+          return { configOptions: client.configOptions };
+        };
+        client.prompt = async () => {
+          prompted = true;
+          return { stopReason: "end_turn" };
+        };
+        return client;
+      },
+    }),
+    (err) => err.reason === "invalid-effort",
+  );
+  assert.equal(prompted, false);
+});
+
 test("runDelegate rejects a stale setup reply that overwrites a newer fast-tier notification", async () => {
   let prompted = false;
   await assert.rejects(

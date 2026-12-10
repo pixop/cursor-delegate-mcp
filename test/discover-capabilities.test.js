@@ -126,6 +126,24 @@ test("discoverCapabilities verifies inline-only Grok effort from parameterized m
   assert.ok(out.perModel["inline-effort-model"].efforts.includes("medium"));
 });
 
+test("discoverCapabilities attempts emergency restore of opening settings on timeout", async () => {
+  const hang = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-restore-hang.js", import.meta.url));
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [hang], options: { shell: false } },
+    }),
+    deadlineMs: 250,
+    handshakeMs: 5000,
+  });
+  assert.equal(out.verified, false);
+  assert.ok(out.warnings.some((w) => /timed out/i.test(w)));
+  assert.ok(
+    out.warnings.some((w) => /emergency restore/i.test(w)),
+    out.warnings.join("; "),
+  );
+});
+
 test("discoverCapabilities aborts a hung restore RPC and still tears down", async () => {
   const hang = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-restore-hang.js", import.meta.url));
   const started = Date.now();

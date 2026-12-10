@@ -540,22 +540,94 @@ test("restoreSessionSettings restores inline effort when no thought-level option
 test("restoreSessionSettings fails when a baseline fast tier cannot be applied", async () => {
   const client = {
     sessionModels: { currentModelId: "m" },
-    configOptions: [{ id: "model", currentValue: "m" }],
+    configOptions: [{ id: "model", currentValue: "m", options: [{ value: "m" }] }],
     setConfigOption: async (_s, configId, value) => {
       if (configId === "model") {
-        client.configOptions = [{ id: "model", currentValue: String(value).split("[")[0] }];
+        const bare = String(value).split("[")[0];
+        if (String(value).includes("[")) {
+          throw Object.assign(new Error("nope"), { code: -32602, message: `Invalid params: setting 'fast' unsupported in ${value}` });
+        }
+        client.configOptions = [{ id: "model", currentValue: bare, options: [{ value: bare }] }];
         return { configOptions: client.configOptions };
       }
       throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" });
     },
     setModel: async (_s, id) => {
-      client.configOptions = [{ id: "model", currentValue: String(id).split("[")[0] }];
+      client.configOptions = [{ id: "model", currentValue: String(id).split("[")[0], options: [{ value: "m" }] }];
       return { configOptions: client.configOptions };
     },
   };
   const restored = await restoreSessionSettings(client, "s", { model: "m", fast: "false" }, { inlineSettings: false });
   assert.equal(restored.ok, false);
-  assert.match(restored.reason, /fast/);
+  assert.match(restored.reason, /fast/i);
+});
+
+test("probeModelCapabilities probes Cursor fast=true through inline fallback without a fast option", async () => {
+  const variants = ["cursor-m", "cursor-m[fast=true]", "cursor-m[fast=false]"];
+  let current = "cursor-m[fast=false]";
+  const client = {
+    sessionModels: { currentModelId: "cursor-m" },
+    configOptions: [{ id: "model", currentValue: current, options: variants.map((value) => ({ value })) }],
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "fast") {
+        throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" });
+      }
+      if (configId === "model") {
+        current = String(value);
+        client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+        client.sessionModels = { currentModelId: String(value).split("[")[0] };
+      }
+      return { configOptions: client.configOptions };
+    },
+    setModel: async (_s, id) => {
+      current = String(id);
+      client.configOptions = [{ id: "model", currentValue: current, options: variants.map((v) => ({ value: v })) }];
+      return { configOptions: client.configOptions };
+    },
+  };
+  const out = await probeModelCapabilities(client, "s", "cursor-m", { inlineSettings: false });
+  assert.equal(out.verified, true);
+  assert.deepEqual(out.perModel.fast, [false, true]);
+});
+
+test("probeModelCapabilities rejects contradictory session and option model readbacks", async () => {
+  const client = {
+    sessionModels: { currentModelId: "composer-2.5" },
+    configOptions: modelOptions("gpt-6.2-sol"),
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        client.sessionModels = { currentModelId: "composer-2.5" };
+        client.configOptions = modelOptions(String(value).split("[")[0]);
+      }
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+    setModel: async (_s, id) => {
+      client.sessionModels = { currentModelId: "composer-2.5" };
+      client.configOptions = modelOptions(String(id).split("[")[0]);
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+  };
+  const out = await probeModelCapabilities(client, "s", "gpt-6.2-sol", { inlineSettings: false });
+  assert.equal(out.verified, false);
+  assert.ok(out.warnings.some((w) => /Contradictory model readback/.test(w)));
+});
+
+test("assertVerifiedPrePrompt rejects contradictory selector and inline effort", () => {
+  const client = {
+    sessionModels: { currentModelId: "m" },
+    configOptions: [
+      { id: "model", currentValue: "m[reasoning_effort=medium,fast=false]" },
+      { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "high" }, { value: "medium" }] },
+    ],
+  };
+  assert.throws(
+    () => assertVerifiedPrePrompt(client, client.configOptions, {
+      model: "m",
+      effort: "high",
+      fast: false,
+    }),
+    (err) => err.reason === "invalid-effort",
+  );
 });
 
 test("probeModelCapabilities probes inline fast=true via parameterized model ids", async () => {

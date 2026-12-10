@@ -440,11 +440,22 @@ export async function runDelegate({
   // session/load replays the previous turn as ordinary updates. state.reset() clears what they
   // set; only this guard keeps them out of progress.
   client.on("background-task", (update) => { if (promptInFlight) state.recordBackgroundTask(update); });
-  const setupState = { observedOptions: /** @type {any[]|undefined} */ (undefined) };
-  const applySetupReply = (opts, source = "rpc") => {
+  const setupState = {
+    observedOptions: /** @type {any[]|undefined} */ (undefined),
+    setupRpcGeneration: 0,
+    notificationGeneration: 0,
+  };
+  const beginSetupRpc = () => ++setupState.setupRpcGeneration;
+  const applySetupReply = (opts, source = "rpc", rpcGen = setupState.setupRpcGeneration) => {
     if (!opts) return undefined;
+    if (source === "notification") {
+      setupState.notificationGeneration = setupState.setupRpcGeneration + 1;
+      setupState.observedOptions = opts;
+      client.configOptions = opts;
+      return opts;
+    }
     const prior = setupState.observedOptions;
-    if (prior && source === "rpc") {
+    if (prior && setupState.notificationGeneration > rpcGen) {
       try {
         const prevFast = fastCurrentValue(prior);
         const nextFast = fastCurrentValue(opts);
@@ -461,7 +472,7 @@ export async function runDelegate({
     client.configOptions = opts;
     return opts;
   };
-  const absorbSetupOptions = (res) => applySetupReply(mergeConfigObservation(client, res), "rpc");
+  const absorbSetupOptions = (res, rpcGen) => applySetupReply(mergeConfigObservation(client, res), "rpc", rpcGen);
   const onSetupConfigUpdate = (u) => {
     if (promptInFlight || !sessionId) return;
     if (typeof u?.sessionId === "string" && u.sessionId !== sessionId) return;
@@ -581,8 +592,8 @@ export async function runDelegate({
       let selected = client.sessionModels?.currentModelId === chosenModel;
       // The selected model's options as last reported, for effectiveEffort.
       let observedOptions = selected ? client.configOptions : undefined;
-      const adoptObserved = (opts) => {
-        const applied = applySetupReply(opts);
+      const adoptObserved = (opts, rpcGen) => {
+        const applied = applySetupReply(opts, "rpc", rpcGen ?? beginSetupRpc());
         if (applied) observedOptions = applied;
         return applied;
       };
@@ -593,7 +604,8 @@ export async function runDelegate({
       if (effort !== undefined) {
         // Which of the two depends on the model's own list, known once it is selected.
         if (!selected) {
-          adoptObserved(await setModelId(client, sessionId, chosenModel));
+          const modelRpc = beginSetupRpc();
+          adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
           selected = true;
         } else if (!observedOptions && Array.isArray(client.configOptions)) {
           observedOptions = client.configOptions;
@@ -609,26 +621,31 @@ export async function runDelegate({
         if (SETTING_VALUE.test(context)) settings.push({ name: "context", value: context, arg: "context", asked: true });
         else settingWarnings.push(`context ${context} was not applied: not a size label or a token count`);
       }
+      const inlineRpc = beginSetupRpc();
       const { applied, refused, sent, options } = inlineSettings
         ? await selectModelInline(client, sessionId, chosenModel, settings, selected)
         : { applied: [], refused: [], sent: false, options: observedOptions };
       if (inlineSettings) {
         if (refused.length) failRefusedSettings(refused, settingWarnings);
-        if (sent) adoptObserved(options);
+        if (sent) adoptObserved(options, inlineRpc);
         if (!selected && !sent) {
-          adoptObserved(await setModelId(client, sessionId, chosenModel));
+          const modelRpc = beginSetupRpc();
+          adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
           selected = true;
         }
       } else if (!selected) {
-        adoptObserved(await setModelId(client, sessionId, chosenModel));
+        const modelRpc = beginSetupRpc();
+        adoptObserved(await setModelId(client, sessionId, chosenModel), modelRpc);
         selected = true;
       }
       let fastTierFallback = false;
       if (!inlineSettings) {
+        const fastRpc = beginSetupRpc();
         const fastRes = await applyFastSeparate(client, sessionId, fast);
-        if (fastRes.options) adoptObserved(fastRes.options);
+        if (fastRes.options) adoptObserved(fastRes.options, fastRpc);
         fastTierFallback = fastRes.inlineFallback === true;
         if (fastRes.inlineFallback) {
+          const inlineFastRpc = beginSetupRpc();
           const tier = await selectModelInline(
             client,
             sessionId,
@@ -637,29 +654,32 @@ export async function runDelegate({
             selected,
           );
           if (tier.refused?.length) failRefusedSettings(tier.refused, settingWarnings);
-          if (tier.options) adoptObserved(tier.options);
+          if (tier.options) adoptObserved(tier.options, inlineFastRpc);
         }
       }
       if (!inlineSettings && context !== undefined && SETTING_VALUE.test(context)) {
+        const ctxRpc = beginSetupRpc();
         const ctx = await applyConfig(client, sessionId, "context", context);
         if (ctx.unsupported) {
           settingWarnings.push(`context ${context} was not applied: this agent does not expose a context option.`);
         } else {
-          adoptObserved(absorbSetupOptions(ctx.res));
+          adoptObserved(absorbSetupOptions(ctx.res, ctxRpc));
         }
       }
       if (listedEffort) {
+        const effortRpc = beginSetupRpc();
         const effortRes = await applyEffortConfig(client, sessionId, chosenModel, listedEffort);
-        const effortOpts = absorbSetupOptions(effortRes);
+        const effortOpts = absorbSetupOptions(effortRes, effortRpc);
         if (!effortOpts) {
           throw makeError(
             "effort-options-unavailable",
             `Cannot verify effort after ${JSON.stringify(listedEffort.value)}: the agent returned no config options.`,
           );
         }
-        adoptObserved(effortOpts);
+        adoptObserved(effortOpts, effortRpc);
       }
-      adoptObserved(absorbSetupOptions(await client.setMode(sessionId, modeIdFor(client, mode))));
+      const modeRpc = beginSetupRpc();
+      adoptObserved(absorbSetupOptions(await client.setMode(sessionId, modeIdFor(client, mode)), modeRpc));
       observedOptions = setupState.observedOptions ?? observedOptions;
       const observedModel = readObservedModel(client, observedOptions);
       if (!observedModel) {
@@ -892,6 +912,9 @@ export async function discoverCapabilities({
   let client;
   let timer;
   let raced = false;
+  let discoverySessionId;
+  /** @type {ReturnType<typeof snapshotSessionSettings> | undefined} */
+  let discoverySessionBaseline;
   /** @type {import("./session-supervisor.js").SessionSupervisor | undefined} */
   let supervisor;
   const run = async () => {
@@ -907,7 +930,9 @@ export async function discoverCapabilities({
         guardDiscoveryClient(client);
         await client.initialize();
         const sess = await client.newSession(tmp);
+        discoverySessionId = sess.sessionId;
         const sessionBaseline = snapshotSessionSettings(client);
+        discoverySessionBaseline = sessionBaseline;
         const offered = (client.sessionModels?.availableModels ?? [])
           .map((m) => m?.modelId)
           .filter((id) => typeof id === "string");
@@ -980,6 +1005,23 @@ export async function discoverCapabilities({
   } finally {
     clearTimeout(timer);
     try { supervisor?.finish(); } catch {}
+    if (client && discoverySessionId && discoverySessionBaseline) {
+      try {
+        const emergency = await restoreSessionSettings(
+          client,
+          discoverySessionId,
+          discoverySessionBaseline,
+          engine,
+        );
+        if (!emergency.ok) {
+          warnings.push(`discovery emergency restore of opening settings failed: ${emergency.reason}`);
+          if (result) result.warnings = [...warnings];
+        }
+      } catch (err) {
+        warnings.push(`discovery emergency restore failed: ${err?.message || String(err)}`);
+        if (result) result.warnings = [...warnings];
+      }
+    }
     let exited = true;
     if (client) {
       try { exited = await client.stop(); } catch { exited = false; }
