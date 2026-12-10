@@ -2529,6 +2529,43 @@ test("a cancel before the prompt ends the delegation without waiting on the setu
 });
 
 // The stub sends a frame as runDelegate reads the image attachment, before the prompt goes out.
+test("runDelegate fails closed when fast tier changes during attachment preparation", async () => {
+  const image = path.join(tmpdir(), `cdm-fast-sneak-${process.pid}-${Date.now()}.png`);
+  writeFileSync(image, Buffer.alloc(64));
+  try {
+    let prompted = false;
+    await assert.rejects(
+      () => runDelegate({
+        spec: "task", workspace: process.cwd(), contextFiles: [image],
+        clientFactory: () => {
+          const client = stubClient("sess-fast-sneak");
+          Object.defineProperty(client, "agentCapabilities", {
+            get: () => {
+              client.configOptions = client.configOptions.map((o) => (
+                o.id === "fast" ? { ...o, currentValue: "true" } : o
+              ));
+              client.emit("update", {
+                sessionId: "sess-fast-sneak",
+                update: { sessionUpdate: "config_option_update", options: client.configOptions },
+              });
+              return { promptCapabilities: { image: true } };
+            },
+          });
+          client.prompt = async () => {
+            prompted = true;
+            return { stopReason: "end_turn" };
+          };
+          return client;
+        },
+      }),
+      (err) => err.reason === "invalid-fast-tier",
+    );
+    assert.equal(prompted, false);
+  } finally {
+    unlinkSync(image);
+  }
+});
+
 test("a frame the agent sends while attachments are read stays out of the result", async () => {
   const image = path.join(tmpdir(), `cdm-chatter-${process.pid}-${Date.now()}.png`);
   writeFileSync(image, Buffer.alloc(64));

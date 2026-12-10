@@ -8,11 +8,14 @@ import {
   applyEffortConfig,
   effectiveEffortProjection,
   guardDiscoveryClient,
+  inlineEffortMatches,
   observedFastTier,
+  parseInlineModelParams,
   probeModelCapabilities,
   readObservedModel,
   selectModelInline,
   setModelId,
+  snapshotModelSessionSettings,
   snapshotSessionSettings,
   restoreSessionSettings,
   verifyFastTier,
@@ -50,13 +53,49 @@ test("applyFastSeparate rejects fast=true when the option is missing", async () 
 
 test("assertVerifiedPrePrompt accepts inline effort echoed in the model id", () => {
   const client = { sessionModels: { currentModelId: "grok-4.7" } };
-  const out = assertVerifiedPrePrompt(client, [{ id: "model", currentValue: "grok-4.7[reasoning_effort=medium]" }, { id: "fast", currentValue: "false" }], {
+  const out = assertVerifiedPrePrompt(client, [{ id: "model", currentValue: "grok-4.7[reasoning_effort=medium,fast=false]" }], {
     model: "grok-4.7",
     effort: "medium",
     fast: false,
     effortInline: true,
   });
   assert.equal(out.effectiveEffort, "medium");
+});
+
+test("snapshotModelSessionSettings captures per-model fast before a probe mutates it", async () => {
+  /** @type {Record<string, string>} */
+  const saved = { a: "true", b: "false" };
+  let current = "a";
+  const optionsFor = (model) => [
+    { id: "model", currentValue: model },
+    { id: "fast", currentValue: saved[model], options: [{ value: "true" }, { value: "false" }] },
+  ];
+  const client = {
+    sessionModels: { currentModelId: "a" },
+    configOptions: optionsFor("a"),
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        current = String(value).split("[")[0];
+        client.configOptions = optionsFor(current);
+        client.sessionModels = { currentModelId: current };
+      } else if (configId === "fast") {
+        saved[current] = String(value);
+        client.configOptions = optionsFor(current);
+      }
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+    setModel: async (_s, id) => {
+      current = String(id).split("[")[0];
+      client.configOptions = optionsFor(current);
+      return { configOptions: client.configOptions, models: client.sessionModels };
+    },
+  };
+  const baselineA = await snapshotModelSessionSettings(client, "s", "a");
+  assert.equal(baselineA.fast, "true");
+  await client.setConfigOption("s", "fast", "false");
+  const restore = await restoreSessionSettings(client, "s", baselineA, { inlineSettings: false });
+  assert.equal(restore.ok, true);
+  assert.equal(client.configOptions.find((o) => o.id === "fast")?.currentValue, "true");
 });
 
 test("guardDiscoveryClient blocks session/prompt after start wiring", async () => {
@@ -121,8 +160,40 @@ test("verifyRequestedEffort enforces availability, acceptance, and live readback
 
 test("observedFastTier requires an explicit fast option value", () => {
   assert.equal(observedFastTier([{ id: "fast", currentValue: "false" }]), false);
+  assert.equal(observedFastTier([{ id: "model", currentValue: "m[fast=false]" }]), false);
   assert.equal(observedFastTier([{ id: "model", currentValue: "m" }]), undefined);
   assert.equal(observedFastTier([{ id: "fast", options: [{ value: "true" }] }]), undefined);
+});
+
+test("inline effort matching rejects substring false positives", () => {
+  assert.equal(inlineEffortMatches("m[reasoning_effort=high]", "high"), true);
+  assert.equal(inlineEffortMatches("m[reasoning_effort=higher]", "high"), false);
+  assert.equal(inlineEffortMatches("m[reasoning_effort=higher]", "high"), false);
+  assert.throws(
+    () => assertVerifiedPrePrompt(
+      { sessionModels: { currentModelId: "m" } },
+      [
+        { id: "model", currentValue: "m[reasoning_effort=higher,fast=false]" },
+        { id: "reasoning_effort", category: "thought_level", currentValue: "higher", options: [{ value: "high" }, { value: "higher" }] },
+      ],
+      { model: "m", effort: "high", fast: false, effortInline: true },
+    ),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("fastCurrentValue rejects contradictory standalone and inline tiers", () => {
+  assert.throws(
+    () => verifyFastTier([{ id: "fast", currentValue: "false" }, { id: "model", currentValue: "m[fast=true]" }], false),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+});
+
+test("parseInlineModelParams rejects duplicate conflicting keys", () => {
+  assert.throws(
+    () => parseInlineModelParams("m[fast=false,fast=true]"),
+    (err) => err.reason === "invalid-fast-tier",
+  );
 });
 
 test("readObservedModel prefers config option then session id", () => {

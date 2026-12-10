@@ -34,7 +34,7 @@ const SESSION = {
     availableModes: [{ id: "default", name: "Agent" }, { id: "plan", name: "Plan" }, { id: "ask", name: "Ask" }],
   },
   models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: MODEL }] },
-  configOptions: [modelOption("grok-4.7"), fastOption()],
+  configOptions: [modelOption("grok-4.7")],
 };
 const PLAN = "---\nname: Hello World README\noverview: \"Add a README.\"\ntodos:\n  - id: write-readme\n    content: Create README.md\n    status: pending\nisProject: false\n---\n\n# Hello-world README plan\n\n1. Write README.md.";
 const USAGE = { inputTokens: 47653, outputTokens: 364, totalTokens: 48017, cachedReadTokens: 32000, cacheCreationTokens: 0, reasoningTokens: 0, modelCalls: 3, numTurns: 3 };
@@ -55,12 +55,19 @@ function answerModel(agent, frame, rows, result) {
   const refuse = (detail) => agent.fail(frame, -32602, "Invalid params", detail);
   /** @type {Record<string, string>} */
   const settings = {};
-  if (list !== undefined && !rows) return refuse(`Cannot use this model: ${id}. Available models: grok-4.7-medium, composer-2.5`);
-  for (const [name, value] of (list ? list.split(",") : []).map((pair) => pair.split("="))) {
-    const row = rows[model]?.[name];
-    if (!row) return refuse(`model '${model}' has no setting '${name}'`);
-    if (!row.includes(value)) return refuse(`setting '${name}' of model '${model}' has no value '${value}'${name === "context" ? "" : `; the row stays at '${row[0]}'`}`);
-    settings[name] = value;
+  const pairs = (list ? list.split(",") : []).map((pair) => pair.split("="));
+  if (list !== undefined && !rows) {
+    if (!pairs.every(([name]) => name === "fast")) {
+      return refuse(`Cannot use this model: ${id}. Available models: grok-4.7-medium, composer-2.5`);
+    }
+    for (const [name, value] of pairs) settings[name] = value;
+  } else {
+    for (const [name, value] of pairs) {
+      const row = rows[model]?.[name];
+      if (!row) return refuse(`model '${model}' has no setting '${name}'`);
+      if (!row.includes(value)) return refuse(`setting '${name}' of model '${model}' has no value '${value}'${name === "context" ? "" : `; the row stays at '${row[0]}'`}`);
+      settings[name] = value;
+    }
   }
   return agent.reply(frame, result(model, settings));
 }
@@ -74,8 +81,9 @@ const elsewhere = await mkdtemp(path.join(tmpdir(), "cursor-grok-wire-other-"));
 // session replaces what session/new and session/load report; rows: null is an agent that takes no
 // settings in a model id; modelFails is the error every model selection gets; echoEffort is the
 // level the effort option reports whatever was set; reword refuses every id with settings in those words,
+// hasFastTierOption adds a dedicated fast config option (newer Build); 2.0.6 carries tier only in the model id.
 // and bareFails is the error the bare id then gets.
-async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, promptMeta, session = SESSION, rows = ROWS, modelFails, reword, bareFails } = {}) {
+async function delegate(args, onPrompt, { load, hasEffort = false, hasFastTierOption = false, echoEffort, promptMeta, session = SESSION, rows = ROWS, modelFails, reword, bareFails } = {}) {
   const agent = await ScriptedAgent.listen();
   const env = { ...process.env, SCRIPTED_AGENT_PORT: String(agent.port) };
   const fastOption = (current = "false") => ({
@@ -84,7 +92,7 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
   const options = (model, effort = "medium", fast = "false") => [
     modelOption(model),
     ...(hasEffort ? [effortOption(effort)] : []),
-    fastOption(fast),
+    ...(hasFastTierOption ? [fastOption(fast)] : []),
   ];
   let currentEffort = session.configOptions?.find((o) => o.id === "reasoning_effort")?.currentValue ?? "medium";
   let currentFast = session.configOptions?.find((o) => o.id === "fast")?.currentValue ?? "false";
@@ -100,7 +108,14 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
     const fast = settings.fast ?? currentFast;
     if (settings.reasoning_effort !== undefined) currentEffort = settings.reasoning_effort;
     if (settings.fast !== undefined) currentFast = settings.fast;
-    return options(model, effort, fast);
+    const opts = options(model, effort, fast);
+    if (!hasFastTierOption && rows !== null && rows[model]?.fast) {
+      return opts.map((o) => (o.id === "model" ? { ...o, currentValue: `${model}[fast=${fast}]` } : o));
+    }
+    if (rows === null) {
+      return [{ ...modelOption(`${model}[fast=false]`), currentValue: `${model}[fast=false]` }];
+    }
+    return opts;
   };
   const reworded = (frame) => reword !== undefined && /\[/.test(frame.params.value ?? frame.params.modelId);
   agent.onFrame = (frame) => {
@@ -125,17 +140,21 @@ async function delegate(args, onPrompt, { load, hasEffort = false, echoEffort, p
           if (reworded(frame)) return agent.fail(frame, -32602, "Invalid params", reword);
           if (bareFails) return agent.fail(frame, bareFails.code, bareFails.message, bareFails.data);
           return answerModel(agent, frame, rows, (model, settings) => {
+            const configOptions = pickOpts(model, settings);
             const entries = Object.entries(settings);
-            const display = entries.length
-              ? `${model}[${entries.map(([k, v]) => `${k}=${v}`).join(",")}]`
-              : model;
-            const configOptions = pickOpts(model, settings).map((o) => (
-              o.id === "model" ? { ...o, currentValue: display } : o
-            ));
+            if (entries.length) {
+              const display = `${model}[${entries.map(([k, v]) => `${k}=${v}`).join(",")}]`;
+              return {
+                configOptions: configOptions.map((o) => (o.id === "model" ? { ...o, currentValue: display } : o)),
+              };
+            }
             return { configOptions };
           });
         }
         if (frame.params.configId === "fast") {
+          if (!hasFastTierOption) {
+            return agent.fail(frame, -32602, "Invalid params", "unknown config option: fast");
+          }
           return agent.reply(frame, { configOptions: pickOpts(MODEL, { fast: frame.params.value }) });
         }
         if (hasEffort && frame.params.configId === "reasoning_effort") {
@@ -361,6 +380,17 @@ test("the agent's plan updates come back as todos, the newest list winning", asy
   ]);
   assert.deepEqual(out.todoProgress, { total: 2, completed: 1, inProgress: 1, pending: 0 });
   assert.equal(out.plan, undefined);
+});
+
+test("a prompt reply that disagrees on tier or effort warns while keeping verified setup", async () => {
+  const { out } = await delegate({ effort: "high" }, say("done"), {
+    hasEffort: true,
+    promptMeta: { modelId: `${MODEL}[fast=true,reasoning_effort=low]` },
+  });
+  assert.equal(out.effectiveFast, false);
+  assert.equal(out.effectiveEffort, "high");
+  assert.ok(out.protocolWarnings?.some((w) => /fast=true/.test(w)));
+  assert.ok(out.protocolWarnings?.some((w) => /reasoning_effort/.test(w) || /verified setup was/.test(w)));
 });
 
 test("the prompt reply's usage is reported, and its model when it differs from the one asked", async () => {

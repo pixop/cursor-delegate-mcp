@@ -31,14 +31,49 @@ import {
   effectiveEffortProjection,
   guardDiscoveryClient,
   mergeConfigObservation,
+  parseInlineModelParams,
   probeModelCapabilities,
   restoreSessionSettings,
   selectModelInline,
   setModelId,
+  snapshotModelSessionSettings,
   snapshotSessionSettings,
   usesInlineModelSettings,
   verifyFastTier,
 } from "./acp-verification.js";
+
+/** Warn when the prompt reply's serving model id disagrees with verified setup. */
+function promptServingWarnings(replyModelId, verified) {
+  if (typeof replyModelId !== "string" || !replyModelId) return [];
+  const warnings = [];
+  const servedBare = bareModelId(replyModelId);
+  if (verified.effectiveModel && servedBare !== verified.effectiveModel) {
+    warnings.push(
+      `the prompt reply reports model ${JSON.stringify(servedBare)} but the verified selection was ${JSON.stringify(verified.effectiveModel)}.`,
+    );
+  }
+  try {
+    const params = parseInlineModelParams(replyModelId);
+    if (params.fast !== undefined && verified.effectiveFast !== undefined) {
+      const servedFast = params.fast === "true";
+      if (servedFast !== verified.effectiveFast) {
+        warnings.push(
+          `the prompt reply reports fast=${params.fast} but verified setup was fast=${verified.effectiveFast}.`,
+        );
+      }
+    }
+    if (params.reasoning_effort !== undefined && verified.effectiveEffort !== undefined
+      && params.reasoning_effort !== verified.effectiveEffort) {
+      warnings.push(
+        `the prompt reply reports reasoning_effort=${JSON.stringify(params.reasoning_effort)}`
+          + ` but verified setup was ${JSON.stringify(verified.effectiveEffort)}.`,
+      );
+    }
+  } catch (err) {
+    warnings.push(`the prompt reply model id has contradictory inline settings: ${err?.message || String(err)}`);
+  }
+  return warnings;
+}
 
 export { DEFAULT_MODEL };
 export const DEFAULT_HANDSHAKE_MS = 60000;
@@ -509,6 +544,11 @@ export async function runDelegate({
       supervisor.setSessionId(sessionId);
       onSessionReady?.(sessionId, client);
       chosenModel = chooseModel(client, model, !!resumeSessionId && !resumeMissed);
+      if (model === undefined && !resumeSessionId && chosenModel !== DEFAULT_MODEL) {
+        settingWarnings.push(
+          `default model ${DEFAULT_MODEL} is not on offer; running on ${chosenModel}. Verify tier separately — fast=false on a substitute does not prove it is non-premium.`,
+        );
+      }
       const targetModel = bareModelId(chosenModel);
       const ranOn = client.sessionModels?.currentModelId;
       if (model === undefined && resumeSessionId && !resumeMissed && typeof ranOn === "string" && ranOn && ranOn !== chosenModel) {
@@ -608,28 +648,32 @@ export async function runDelegate({
         );
       }
       if (fastTierFallback && observedOptions) verifyFastTier(observedOptions, fast);
-      const verified = assertVerifiedPrePrompt(client, observedOptions, {
+      const prePromptExpected = {
         model: observedModel,
         requestedModel: model !== undefined ? model : targetModel,
         effort,
         fast,
         effortInline: applied.some((s) => s.name === EFFORT_SETTING),
-      });
-      verifiedModel = verified.effectiveModel;
-      effectiveFast = verified.effectiveFast;
-      effectiveEffort = verified.effectiveEffort;
-      effectiveEffortDetails = verified.effectiveEffortDetails
-        ?? effectiveEffortProjection(
-          observedOptions,
-          effort,
-          applied.some((s) => s.name === EFFORT_SETTING),
-        ).map;
+      };
+      let verified = assertVerifiedPrePrompt(client, observedOptions, prePromptExpected);
       // Everything a session/load replay may have written belongs to the previous turn.
       state.reset();
       supervisor.promptStarted();
       startHeartbeat();
       try {
         const blocks = await buildContextBlocks(contextFiles, workspace, client, contextWarnings);
+        if (setupState.observedOptions) observedOptions = setupState.observedOptions;
+        else if (Array.isArray(client.configOptions)) observedOptions = client.configOptions;
+        verified = assertVerifiedPrePrompt(client, observedOptions, prePromptExpected);
+        verifiedModel = verified.effectiveModel;
+        effectiveFast = verified.effectiveFast;
+        effectiveEffort = verified.effectiveEffort;
+        effectiveEffortDetails = verified.effectiveEffortDetails
+          ?? effectiveEffortProjection(
+            observedOptions,
+            effort,
+            applied.some((s) => s.name === EFFORT_SETTING),
+          ).map;
         // Raised with the prompt, so a frame sent while attachments were read is not folded in.
         promptInFlight = true;
         const turn = client.prompt(sessionId, [{ type: "text", text: promptText }, ...blocks]);
@@ -684,12 +728,15 @@ export async function runDelegate({
     if (!!resumeSessionId && sessionId === resumeSessionId) out.resumed = true;
   if (verifiedModel) out.effectiveModel = verifiedModel;
   if (effectiveFast !== undefined) out.effectiveFast = effectiveFast;
-    const reported = typeof res?._meta?.modelId === "string" ? bareModelId(res._meta.modelId) : "";
-    if (reported && verifiedModel && reported !== verifiedModel) {
-      protocolWarnings.push(
-        `the prompt reply reports model ${JSON.stringify(reported)} but the verified selection was ${JSON.stringify(verifiedModel)}.`,
-      );
-      out.effectiveModel = reported;
+    const replyModelId = typeof res?._meta?.modelId === "string" ? res._meta.modelId : "";
+    if (replyModelId && verifiedModel !== undefined) {
+      protocolWarnings.push(...promptServingWarnings(replyModelId, {
+        effectiveModel: verifiedModel,
+        effectiveFast,
+        effectiveEffort,
+      }));
+      const reportedBare = bareModelId(replyModelId);
+      if (reportedBare && reportedBare !== verifiedModel) out.effectiveModel = reportedBare;
     }
     if (effectiveEffort !== undefined) out.effectiveEffort = effectiveEffort;
     if (effectiveEffortDetails !== undefined) out.effectiveEffortDetails = effectiveEffortDetails;
@@ -814,6 +861,10 @@ export async function discoverCapabilities({
   const probedAt = new Date().toISOString();
   const tmp = await mkdtemp(path.join(tmpdir(), "delegate-cap-probe-"));
   let client;
+  /** @type {{ sessionId: string }|undefined} */
+  let discoverySession;
+  /** @type {{ model?: string, fast?: string, efforts?: Record<string, string> }|undefined} */
+  let discoverySessionBaseline;
   let timer;
   let raced = false;
   const run = async () => {
@@ -829,7 +880,9 @@ export async function discoverCapabilities({
         guardDiscoveryClient(client);
         await client.initialize();
         const sess = await client.newSession(tmp);
-        const baseline = snapshotSessionSettings(client);
+        discoverySession = sess;
+        const sessionBaseline = snapshotSessionSettings(client);
+        discoverySessionBaseline = sessionBaseline;
         const offered = (client.sessionModels?.availableModels ?? [])
           .map((m) => m?.modelId)
           .filter((id) => typeof id === "string");
@@ -838,15 +891,28 @@ export async function discoverCapabilities({
         const verifiedIds = [];
         let settingsRestored = true;
         for (const modelId of offered) {
+          let modelBaseline;
+          try {
+            modelBaseline = await snapshotModelSessionSettings(client, sess.sessionId, modelId);
+          } catch (err) {
+            settingsRestored = false;
+            warnings.push(`discovery could not snapshot settings for ${modelId}: ${err?.message || String(err)}`);
+            continue;
+          }
           const probe = await probeModelCapabilities(client, sess.sessionId, modelId, engine);
           warnings.push(...probe.warnings);
           perModel[modelId] = probe.perModel;
           if (probe.verified && probe.perModel.fast?.includes(false)) verifiedIds.push(modelId);
-          const restore = await restoreSessionSettings(client, sess.sessionId, baseline, engine);
+          const restore = await restoreSessionSettings(client, sess.sessionId, modelBaseline, engine);
           if (!restore.ok) {
             settingsRestored = false;
-            warnings.push(`discovery could not restore provider settings after probing ${modelId}: ${restore.reason}`);
+            warnings.push(`discovery could not restore provider settings for ${modelId} after probe: ${restore.reason}`);
           }
+        }
+        const sessionRestore = await restoreSessionSettings(client, sess.sessionId, sessionBaseline, engine);
+        if (!sessionRestore.ok) {
+          settingsRestored = false;
+          warnings.push(`discovery could not restore opening session settings: ${sessionRestore.reason}`);
         }
         const verified = verifiedIds.length > 0 && settingsRestored;
         return {
@@ -888,6 +954,29 @@ export async function discoverCapabilities({
   } finally {
     clearTimeout(timer);
     let exited = true;
+    if (client && discoverySession?.sessionId && discoverySessionBaseline) {
+      try {
+        const restore = await restoreSessionSettings(
+          client,
+          discoverySession.sessionId,
+          discoverySessionBaseline,
+          engine,
+        );
+        if (!restore.ok) {
+          warnings.push(`discovery could not restore provider settings during teardown: ${restore.reason}`);
+          if (result?.verified === true) {
+            result.verified = false;
+            result.models = [];
+          }
+        }
+      } catch (err) {
+        warnings.push(`discovery restore during teardown failed: ${err?.message || String(err)}`);
+        if (result?.verified === true) {
+          result.verified = false;
+          result.models = [];
+        }
+      }
+    }
     if (client) {
       try { exited = await client.stop(); } catch { exited = false; }
     }

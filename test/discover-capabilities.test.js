@@ -81,6 +81,36 @@ test("discoverCapabilities returns unverified on timeout", async () => {
   assert.ok(out.warnings.some((w) => /timed out/i.test(w)));
 });
 
+test("discoverCapabilities restores per-model persisted tiers after probing each model", async () => {
+  const persist = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-persist.js", import.meta.url));
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [persist], options: { shell: false } },
+    }),
+    deadlineMs: 15000,
+    handshakeMs: 15000,
+  });
+  assert.equal(out.verified, true);
+  assert.ok(!out.warnings.some((w) => /could not restore provider settings for model-a/i.test(w)));
+});
+
+test("discoverCapabilities verifies inline-only Grok effort from parameterized model ids", async () => {
+  const inline = fileURLToPath(new URL("./fixtures/fake-acp-capabilities-inline-effort.js", import.meta.url));
+  const out = await discoverCapabilities({
+    clientFactory: (opts) => new AcpClient({
+      ...opts,
+      spawnSpec: { command: process.execPath, args: [inline], options: { shell: false } },
+    }),
+    deadlineMs: 15000,
+    handshakeMs: 15000,
+  });
+  assert.equal(out.verified, true);
+  assert.ok(out.models.includes("inline-effort-model"));
+  assert.ok(out.perModel["inline-effort-model"].efforts.includes("high"));
+  assert.ok(out.perModel["inline-effort-model"].efforts.includes("medium"));
+});
+
 test("discoverCapabilities downgrades verified when agent stop is not confirmed", async () => {
   const out = await discoverCapabilities({
     clientFactory: (opts) => {

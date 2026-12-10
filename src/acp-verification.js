@@ -24,16 +24,71 @@ export function bareModelId(modelId) {
   return modelId.split("[")[0];
 }
 
-export function fastCurrentValue(options) {
-  const fast = (Array.isArray(options) ? options : []).find((o) => o?.id === "fast");
-  if (typeof fast?.currentValue === "string") return fast.currentValue;
-  const paramId = (Array.isArray(options) ? options : []).find((o) => o?.id === "model")?.currentValue;
-  if (typeof paramId !== "string" || !paramId.includes("[")) return undefined;
-  const bracket = /\[([^\]]+)\]/.exec(paramId)?.[1] ?? "";
-  for (const pair of bracket.split(",").filter(Boolean)) {
-    const [name, val] = pair.split("=");
-    if (name === "fast" && (val === "true" || val === "false")) return val;
+/**
+ * Exact key=value pairs from a parameterized model id or model option value.
+ * @param {string} modelCurrentValue
+ */
+export function parseInlineModelParams(modelCurrentValue) {
+  if (typeof modelCurrentValue !== "string") return {};
+  const bracket = /\[([^\]]+)\]/.exec(modelCurrentValue)?.[1];
+  if (bracket === undefined) return {};
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const pair of bracket.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const key = pair.slice(0, eq);
+    const val = pair.slice(eq + 1);
+    if (Object.prototype.hasOwnProperty.call(out, key) && out[key] !== val) {
+      throw makeError(
+        "invalid-fast-tier",
+        `Contradictory inline settings for ${JSON.stringify(key)} in ${JSON.stringify(modelCurrentValue)}.`,
+      );
+    }
+    out[key] = val;
   }
+  return out;
+}
+
+/**
+ * @param {any[]|undefined} options
+ * @param {string} name
+ */
+export function inlineSettingFromOptions(options, name) {
+  const paramId = (Array.isArray(options) ? options : []).find((o) => o?.id === "model")?.currentValue;
+  if (typeof paramId !== "string") return undefined;
+  return parseInlineModelParams(paramId)[name];
+}
+
+/**
+ * @param {string|undefined} paramId
+ * @param {string} effort
+ */
+export function inlineEffortMatches(paramId, effort) {
+  if (typeof paramId !== "string") return false;
+  return parseInlineModelParams(paramId)[EFFORT_SETTING] === effort;
+}
+
+export function fastCurrentValue(options) {
+  const standalone = (Array.isArray(options) ? options : []).find((o) => o?.id === "fast");
+  const fromOpt = typeof standalone?.currentValue === "string" ? standalone.currentValue : undefined;
+  let fromInline;
+  try {
+    fromInline = inlineSettingFromOptions(options, "fast");
+  } catch {
+    throw makeError(
+      "invalid-fast-tier",
+      "Cannot verify fast tier: the model id reports contradictory fast settings.",
+    );
+  }
+  if (fromOpt !== undefined && fromInline !== undefined && fromOpt !== fromInline) {
+    throw makeError(
+      "invalid-fast-tier",
+      `Contradictory fast tier: option reports ${JSON.stringify(fromOpt)} but model id reports ${JSON.stringify(fromInline)}.`,
+    );
+  }
+  const got = fromOpt ?? fromInline;
+  if (got === "true" || got === "false") return got;
   return undefined;
 }
 
@@ -141,9 +196,7 @@ export function effectiveEffortProjection(options, requestedEffort, effortApplie
   const map = effortSettings(options);
   if (requestedEffort !== undefined) {
     const paramId = (Array.isArray(options) ? options : []).find((o) => o?.id === "model")?.currentValue;
-    const inId = effortAppliedInline === true
-      && typeof paramId === "string"
-      && paramId.includes(`${EFFORT_SETTING}=${requestedEffort}`);
+    const inId = effortAppliedInline === true && inlineEffortMatches(paramId, requestedEffort);
     if (inId) {
       const effortMap = map ?? { [EFFORT_SETTING]: requestedEffort };
       return { scalar: requestedEffort, map: effortMap };
@@ -211,9 +264,7 @@ export function assertVerifiedPrePrompt(client, options, expected) {
   if (expected.effort !== undefined) {
     const paramId = (Array.isArray(options) ? options : [])
       .find((o) => o?.id === "model")?.currentValue;
-    const inId = expected.effortInline === true
-      && typeof paramId === "string"
-      && paramId.includes(`${EFFORT_SETTING}=${expected.effort}`);
+    const inId = expected.effortInline === true && inlineEffortMatches(paramId, expected.effort);
     if (!inId) verifyRequestedEffort(options, effectiveModel, expected.effort);
   }
   const { scalar, map } = effectiveEffortProjection(
@@ -338,9 +389,9 @@ function verifyInlineSettingsReadback(model, settings, options) {
     if (s.name === EFFORT_SETTING) {
       const paramId = (Array.isArray(options) ? options : [])
         .find((o) => o?.id === "model")?.currentValue;
-      const inId = typeof paramId === "string"
-        && paramId.includes(`${EFFORT_SETTING}=${s.value}`);
-      if (!inId) verifyRequestedEffort(options, bareModelId(model), s.value);
+      if (!inlineEffortMatches(paramId, s.value)) {
+        verifyRequestedEffort(options, bareModelId(model), s.value);
+      }
     } else if (s.name === "fast") {
       verifyFastTier(options, s.value === "true");
     }
@@ -357,6 +408,22 @@ export function snapshotSessionSettings(client) {
     model: readObservedModel(client, client.configOptions),
     fast: fastCurrentValue(client.configOptions),
     efforts: effortSettings(client.configOptions),
+  };
+}
+
+/**
+ * Selects a model and snapshots its live settings (for per-model restore after discovery probes).
+ * @param {import("./acp-client.js").AcpClient} client
+ * @param {string} sessionId
+ * @param {string} modelId
+ */
+export async function snapshotModelSessionSettings(client, sessionId, modelId) {
+  const options = await setModelId(client, sessionId, modelId);
+  assertObservedModelIs(client, options, modelId);
+  return {
+    model: modelId,
+    fast: fastCurrentValue(options),
+    efforts: effortSettings(options),
   };
 }
 
@@ -458,7 +525,14 @@ export async function probeModelCapabilities(client, sessionId, modelId, engine)
         }
         if (!after) throw makeError("effort-options-unavailable", `no options after effort ${level}`);
         verifyFastTier(after, false);
-        verifyRequestedEffort(after, modelId, level);
+        if (engine.inlineSettings && !hasListedEffort) {
+          verifyInlineSettingsReadback(modelId, [
+            { name: EFFORT_SETTING, value: level },
+            { name: "fast", value: "false" },
+          ], after);
+        } else {
+          verifyRequestedEffort(after, modelId, level);
+        }
         assertObservedModelIs(client, after, modelId);
         out.efforts.push(level);
         options = after;
@@ -559,9 +633,10 @@ export async function selectModelInline(client, sessionId, model, settings, sele
         );
       }
       refused.push(...dropped.filter((s) => s.asked).map((s) => `${s.arg} ${s.value} was not applied: ${detail}`));
+      const verifyUnread = unread ? [...dropped] : [];
       rest = rest.filter((s) => !dropped.includes(s));
       if (unread) {
-        if (options) verifyInlineSettingsReadback(model, rest.filter((s) => !dropped.includes(s)), options);
+        if (options) verifyInlineSettingsReadback(model, verifyUnread, options);
         return { applied: [], refused, sent: true, options };
       }
     }
