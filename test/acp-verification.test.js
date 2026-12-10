@@ -5,13 +5,25 @@ import {
   assertModelMatchesRequest,
   assertVerifiedPrePrompt,
   applyFastSeparate,
+  applyEffortConfig,
+  effectiveEffortProjection,
   guardDiscoveryClient,
+  observedFastTier,
+  probeModelCapabilities,
+  readObservedModel,
+  selectModelInline,
+  setModelId,
   verifyFastTier,
+  verifyRequestedEffort,
 } from "../src/acp-verification.js";
 
 test("verifyFastTier rejects unconfirmed fast=true", () => {
   assert.throws(
     () => verifyFastTier([{ id: "fast", currentValue: "false" }], true),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+  assert.throws(
+    () => verifyFastTier([{ id: "model", currentValue: "m" }], true),
     (err) => err.reason === "invalid-fast-tier",
   );
 });
@@ -60,5 +72,222 @@ test("guardDiscoveryClient blocks session/prompt after start wiring", async () =
   await assert.rejects(
     () => client.peer.request("session/prompt", {}),
     (err) => err.reason === "discovery-forbidden",
+  );
+});
+
+test("guardDiscoveryClient cancels permission requests and rejects other inbound RPCs", async () => {
+  const client = new EventEmitter();
+  let responded;
+  let respondedError;
+  client.peer = {
+    request: async () => ({}),
+    respond: (id, payload) => { responded = { id, payload }; },
+    respondError: (id, code, message) => { respondedError = { id, code, message }; },
+  };
+  client.router = async () => {};
+  guardDiscoveryClient(client);
+  await client.router(1, "session/request_permission");
+  assert.deepEqual(responded?.payload, { outcome: { outcome: "cancelled" } });
+  await client.router(2, "session/update");
+  assert.equal(respondedError?.code, -32601);
+  assert.match(String(respondedError?.message), /read-only capability discovery blocked inbound session\/update/);
+});
+
+test("verifyRequestedEffort enforces availability, acceptance, and live readback", () => {
+  const opts = [
+    { id: "model", currentValue: "m" },
+    { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+  ];
+  assert.throws(
+    () => verifyRequestedEffort([{ id: "model", currentValue: "m" }], "m", "high"),
+    (err) => err.reason === "effort-options-unavailable",
+  );
+  assert.throws(
+    () => verifyRequestedEffort(opts, "m", "max"),
+    (err) => err.reason === "invalid-effort",
+  );
+  assert.throws(
+    () => verifyRequestedEffort(
+      opts.map((o) => (o.id === "reasoning_effort" ? { ...o, currentValue: "low" } : o)),
+      "m",
+      "high",
+    ),
+    (err) => err.reason === "invalid-effort",
+  );
+  assert.equal(verifyRequestedEffort(opts, "m", "high")?.value, "high");
+});
+
+test("observedFastTier distinguishes missing evidence from explicit false", () => {
+  assert.equal(observedFastTier([{ id: "fast", currentValue: "false" }]), false);
+  assert.equal(observedFastTier([{ id: "model", currentValue: "m" }]), false);
+  assert.equal(observedFastTier([{ id: "fast", options: [{ value: "true" }] }]), undefined);
+});
+
+test("readObservedModel prefers config option then session id", () => {
+  const client = { sessionModels: { currentModelId: "sess-model" }, configOptions: [{ id: "model", currentValue: "opt-model" }] };
+  assert.equal(readObservedModel(client, client.configOptions), "opt-model");
+  assert.equal(readObservedModel({ sessionModels: { currentModelId: "bare[x=y]" } }, undefined), "bare");
+});
+
+test("effectiveEffortProjection keeps keyed map when scalars disagree", () => {
+  const options = [
+    { id: "thinking", category: "thought_level", currentValue: "true", options: [{ value: "true" }, { value: "false" }] },
+    { id: "reasoning_effort", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+  ];
+  const out = effectiveEffortProjection(options, undefined, false);
+  assert.equal(out.scalar, undefined);
+  assert.deepEqual(out.map, { thinking: "true", reasoning_effort: "low" });
+  const mismatched = options.map((o) => (o.id === "reasoning_effort" ? { ...o, currentValue: "low" } : o));
+  assert.throws(
+    () => effectiveEffortProjection(mismatched, "high", false),
+    (err) => err.reason === "invalid-effort",
+  );
+});
+
+test("assertVerifiedPrePrompt fails when model or fast tier cannot be read", () => {
+  assert.throws(
+    () => assertVerifiedPrePrompt({ sessionModels: {} }, [], { model: "m", fast: false }),
+    (err) => err.reason === "unknown-model",
+  );
+  assert.throws(
+    () => assertVerifiedPrePrompt(
+      { sessionModels: { currentModelId: "m" } },
+      [{ id: "model", currentValue: "m" }, { id: "fast", options: [{ value: "true" }, { value: "false" }] }],
+      { model: "m", fast: false },
+    ),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+});
+
+test("applyFastSeparate allows standard tier via inline fallback when fast option is absent", async () => {
+  const client = {
+    configOptions: [{ id: "model", currentValue: "m" }],
+    setConfigOption: async () => { throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: fast" }); },
+  };
+  const out = await applyFastSeparate(client, "s", false);
+  assert.equal(out.inlineFallback, true);
+});
+
+test("setModelId and applyEffortConfig surface provider failures", async () => {
+  const client = {
+    configOptions: [{ id: "model", currentValue: "m" }],
+    setConfigOption: async (_s, id) => {
+      if (id === "model") return { configOptions: [{ id: "model", currentValue: "m2" }] };
+      throw Object.assign(new Error("nope"), { code: -32602, message: "unknown model config option: reasoning_effort" });
+    },
+    setModel: async () => ({ configOptions: [{ id: "model", currentValue: "legacy" }] }),
+  };
+  const opts = await setModelId(client, "s", "m2");
+  assert.equal(opts?.[0]?.currentValue, "m2");
+  await assert.rejects(
+    () => applyEffortConfig(client, "s", "m", { id: "reasoning_effort", value: "high" }),
+    (err) => err.reason === "effort-options-unavailable",
+  );
+});
+
+test("selectModelInline drops refused context but keeps mandatory effort failures", async () => {
+  const calls = [];
+  const client = {
+    setConfigOption: async (_s, _id, value) => {
+      calls.push(value);
+      if (String(value).includes("context=wide")) {
+        throw Object.assign(new Error("bad"), { code: -32602, message: "Invalid params: setting 'context' is unsupported" });
+      }
+      return { configOptions: [{ id: "model", currentValue: String(value).split("[")[0] }] };
+    },
+    setModel: async (_s, id) => ({ configOptions: [{ id: "model", currentValue: id }] }),
+    configOptions: [],
+  };
+  const ctx = await selectModelInline(client, "s", "m", [
+    { name: "context", value: "wide", arg: "context", asked: true },
+  ], false);
+  assert.equal(ctx.refused.length, 1);
+});
+
+test("probeModelCapabilities records top-level probe failure", async () => {
+  const client = {
+    setConfigOption: async () => { throw new Error("boom"); },
+    setModel: async () => { throw new Error("boom"); },
+    sessionModels: {},
+    configOptions: [],
+  };
+  const out = await probeModelCapabilities(client, "s", "m", { inlineSettings: false });
+  assert.equal(out.verified, false);
+  assert.ok(out.warnings.some((w) => /m: boom/.test(w)));
+});
+
+function modelOptions(model, effort = "medium", fast = "false") {
+  return [
+    { id: "model", currentValue: model, options: [{ value: model }] },
+    { id: "fast", currentValue: fast, options: [{ value: "true" }, { value: "false" }] },
+    { id: "reasoning_effort", category: "thought_level", currentValue: effort, options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+  ];
+}
+
+test("probeModelCapabilities verifies efforts and fast tiers on the Cursor path", async () => {
+  let opts = modelOptions("gpt-6.2-sol");
+  const client = {
+    sessionModels: { currentModelId: "gpt-6.2-sol" },
+    configOptions: opts,
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "model") {
+        opts = modelOptions(String(value).split("[")[0], opts.find((o) => o.id === "reasoning_effort")?.currentValue);
+        client.sessionModels = { currentModelId: String(value).split("[")[0] };
+      } else if (configId === "fast") {
+        opts = opts.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+      } else if (configId === "reasoning_effort") {
+        opts = opts.map((o) => (o.id === "reasoning_effort" ? { ...o, currentValue: String(value) } : o));
+      }
+      client.configOptions = opts;
+      return { configOptions: opts };
+    },
+    setModel: async (_s, id) => {
+      opts = modelOptions(String(id).split("[")[0]);
+      client.configOptions = opts;
+      return { configOptions: opts };
+    },
+  };
+  const out = await probeModelCapabilities(client, "s", "gpt-6.2-sol", { inlineSettings: false });
+  assert.equal(out.verified, true);
+  assert.deepEqual(out.perModel.efforts, ["low", "medium", "high"]);
+  assert.deepEqual(out.perModel.fast, [false, true]);
+});
+
+test("probeModelCapabilities records fast=true failure without marking standard tier verified alone", async () => {
+  let opts = modelOptions("m");
+  const client = {
+    sessionModels: { currentModelId: "m" },
+    configOptions: opts,
+    setConfigOption: async (_s, configId, value) => {
+      if (configId === "fast" && value === "true") {
+        throw Object.assign(new Error("nope"), { code: -32602, message: "Invalid params: setting 'fast' unsupported" });
+      }
+      if (configId === "fast") opts = opts.map((o) => (o.id === "fast" ? { ...o, currentValue: String(value) } : o));
+      client.configOptions = opts;
+      return { configOptions: opts };
+    },
+    setModel: async (_s, id) => {
+      opts = modelOptions(String(id).split("[")[0]);
+      client.configOptions = opts;
+      return { configOptions: opts };
+    },
+  };
+  const out = await probeModelCapabilities(client, "s", "m", { inlineSettings: false });
+  assert.equal(out.verified, true);
+  assert.deepEqual(out.perModel.fast, [false]);
+  assert.ok(out.warnings.some((w) => /fast=true:/.test(w)));
+});
+
+test("selectModelInline invalid effort with a named setting is invalid-effort", async () => {
+  const client = {
+    setConfigOption: async () => {
+      throw Object.assign(new Error("bad"), { code: -32602, message: "Invalid params: setting 'reasoning_effort' unsupported value 'high'" });
+    },
+    setModel: async () => ({ configOptions: [] }),
+    configOptions: [],
+  };
+  await assert.rejects(
+    () => selectModelInline(client, "s", "m", [{ name: "reasoning_effort", value: "high", arg: "effort", asked: true }], false),
+    (err) => err.reason === "invalid-effort",
   );
 });

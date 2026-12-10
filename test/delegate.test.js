@@ -2714,3 +2714,32 @@ test("runDelegate turns the agent's subagents off in every mode", async () => {
   assert.deepEqual(await envOf("ask"), { GROK_SUBAGENTS: "0" });
   assert.deepEqual(await envOf("agent"), { GROK_SUBAGENTS: "0" });
 });
+
+test("runDelegate rejects refused fast tier before prompting", async () => {
+  const factory = () => {
+    const client = stubClient("sess-fast-refused");
+    const baseOpts = [
+      { id: "model", currentValue: "composer-2.5" },
+      { id: "fast", currentValue: "false", options: [{ value: "true" }, { value: "false" }] },
+    ];
+    client.newSession = async () => {
+      client.sessionModels = { currentModelId: "composer-2.5", availableModels: [{ modelId: "composer-2.5" }] };
+      client.configOptions = baseOpts;
+      return { sessionId: "sess-fast-refused" };
+    };
+    client.setConfigOption = async (_sid, configId, value) => {
+      if (configId === "model" && /fast=true/.test(String(value))) {
+        throw rpcError(-32602, "Invalid params: setting 'fast' has no value 'true'");
+      }
+      return { configOptions: baseOpts };
+    };
+    client.prompt = async () => {
+      throw new Error("prompt should not run");
+    };
+    return client;
+  };
+  await assert.rejects(
+    () => runDelegate({ spec: "task", fast: true, workspace: process.cwd(), clientFactory: factory }),
+    (err) => err.reason === "invalid-fast-tier",
+  );
+});

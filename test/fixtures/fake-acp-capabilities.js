@@ -68,10 +68,18 @@ rl.on("line", (line) => {
       const raw = String(value);
       const bare = raw.split("[")[0];
       const bracket = /\[([^\]]+)\]/.exec(raw)?.[1] ?? "";
+      /** @type {string|undefined} */
+      let bracketFast;
       for (const pair of bracket.split(",").filter(Boolean)) {
         const [name, val] = pair.split("=");
-        if (name === "fast" && val !== "false") {
-          return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: `setting 'fast' has no value '${val}'` } });
+        if (name === "fast") {
+          if (val !== "true" && val !== "false") {
+            return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: `setting 'fast' has no value '${val}'` } });
+          }
+          if (bare === "composer-2.5" && val === "true") {
+            return out({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params", data: "setting 'fast' has no value 'true'" } });
+          }
+          bracketFast = val;
         }
       }
       if (!MODELS.includes(bare)) {
@@ -79,7 +87,11 @@ rl.on("line", (line) => {
       }
       currentModel = bare;
       currentEffort = bare === "composer-2.5" ? "medium" : currentEffort;
-      return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: optionsFor(bare, currentEffort) } });
+      let opts = optionsFor(bare, currentEffort);
+      if (bracketFast !== undefined) {
+        opts = opts.map((o) => (o.id === "fast" ? { ...o, currentValue: bracketFast } : o));
+      }
+      return out({ jsonrpc: "2.0", id: m.id, result: { configOptions: opts } });
     }
     if (configId === "fast") {
       if (currentModel === "composer-2.5" && String(value) === "true") {
