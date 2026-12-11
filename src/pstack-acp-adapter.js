@@ -134,6 +134,10 @@ export function verifyPstackSessionConfig(state, expectedModel, expectedEffort, 
   }
 }
 
+function isEffortConfigId(configId, options) {
+  return (Array.isArray(options) ? options : []).some((o) => o?.id === configId && isThoughtLevel(o));
+}
+
 /**
  * Observe ACP config replies on a client and fail closed before prompt if model, fast tier, or
  * effort diverge from what pstack requested.
@@ -141,10 +145,6 @@ export function verifyPstackSessionConfig(state, expectedModel, expectedEffort, 
  * @param {string} expectedModel bare model id
  * @param {string|undefined} expectedEffort
  */
-function isEffortConfigId(configId, options) {
-  return (Array.isArray(options) ? options : []).some((o) => o?.id === configId && isThoughtLevel(o));
-}
-
 export function guardAcpClient(client, expectedModel, expectedEffort) {
   /** @type {PstackObservation} */
   const state = {};
@@ -272,7 +272,10 @@ async function probeOneModel(client, sessionId, modelId, cancelled) {
   return { efforts, fast: [false] };
 }
 
-/** Read-only probe of target models via ACP session settings (no prompt). */
+/**
+ * Read-only probe of target models via ACP session settings (no prompt).
+ * @param {{readOnly?: boolean, deadlineMs?: number, clientFactory?: (opts: any) => any}} [options]
+ */
 export async function discoverCapabilities({
   readOnly = true,
   deadlineMs = DEFAULT_DISCOVERY_MS,
